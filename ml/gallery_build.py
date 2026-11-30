@@ -22,12 +22,24 @@ Two corpora:
             The queue's folders are one-shot misses (--queue-order, --queue-add). --collect [<downloads>] first moves
             Untessellator's downloads into them: <name>.stp (Untessellator names it after the mesh) as export.step,
             and each Untessellator-report-*.zip as the report.zip of the part whose mesh has its triangle count.
+            A one-shot miss whose <id>.stp is in the downloads gets a folder first, so a part opened from its
+            gallery page ("Open in Untessellator") and exported is collected with no queue step.
 
 Writes into the site:
-  data/gallery.json       the criteria, a tally per corpus, and one row per matching part
-  parts/<id>/view.bin     our STEP's faces (triangulated per face) and edges, for the viewer
-  parts/<id>/<id>.zip     input.stl, export.step, original.step, match.json
+  data/gallery.json       the criteria, a tally per corpus, one row per matching part and one per one-shot miss
+                          (corpus "missed", the "Not matched yet" tab)
+  data/results.csv        every one-shot part's verdict, in corpus_score.py's columns
+  parts/<id>/view.bin     a match: our STEP's faces (triangulated per face) and edges, for the viewer.
+                          A miss: the original's
+  parts/<id>/view-ours.bin  a miss: our STEP, when it has at most OURS_VIEW_FACES (not a facet fallback)
+  parts/<id>/<id>.zip     a match: input.stl, export.step, original.step, match.json.
+                          A miss: original.step, labels.json, match.json, and export.step when it is viewable
+  parts/<id>/<id>.stl     a miss: the input, which the page opens in Untessellator (?mesh=) for painting
   parts/<id>/thumb.png    drawn by the site's own viewer in headless Chrome (--no-thumbs skips)
+
+--corpus also writes <work>/corpus/untessellator-<name>.zip, the test corpus the site links to as a release
+download: stl/<id>.stl, original/<id>.step, labels/<id>.json (the original face of every triangle), the
+one-shot results as results-<commit>.csv and a README. Upload it to the gallery repo's release <name>.
 
 and into --work:
   match/<id>.json         step_match's report per part, reused while neither STEP changes
@@ -57,8 +69,19 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from corpus_score import COLUMNS, reason_key, row as result_row  # noqa: E402
 
-KINDS = ['plane', 'cylinder', 'cone', 'sphere', 'torus', 'bspline', 'revolution', 'extrusion', 'other']
+GALLERY_REPO = 'h0witzer/Untessellator-Gallery'
+ABC_TYPES = ['Plane', 'Cylinder', 'Cone', 'Sphere', 'Torus', 'Revolution', 'Extrusion', 'BSpline', 'Other']
+
+
+def ours_viewable(rep):
+    """A miss's export gets a view and goes in its zip unless it is a facet fallback (far more faces than the
+    original: thousands of flat triangles, tens of MB of STEP)."""
+    t, o = (rep or {}).get('truth') or {}, (rep or {}).get('ours') or {}
+    return bool(o.get('faces')) and o['faces'] <= 3 * (t.get('faces') or 0) + 50
+
+KINDS =['plane', 'cylinder', 'cone', 'sphere', 'torus', 'bspline', 'revolution', 'extrusion', 'other']
 CHROME = [Path('C:/Program Files/Google/Chrome/Application/chrome.exe'),
           Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')]
 
@@ -263,7 +286,8 @@ def oneshot_jobs(args):
         rj = args.oneshot_out / f'{pid}.json'
         if rj.exists():
             r = json.loads(rj.read_text())
-            info = {'paint_secs': r.get('paint_secs'), 'knit_secs': r.get('knit_secs'), 'groups': r.get('groups')}
+            info = {'paint_secs': r.get('paint_secs'), 'knit_secs': r.get('knit_secs'), 'groups': r.get('groups'),
+                    'tier': r.get('tier')}
             type_count = r.get('typeCount')
             if r.get('repair'):                         # studioExport --repair: the first export was not analytic
                 info.update(repaired=True, repair_kept=len(r['repair'].get('kept', [])),
@@ -330,16 +354,218 @@ def write_part(site, job, rep):
     leaves unchanged parts unchanged in the site's git history."""
     d = site / 'parts' / job['id']
     d.mkdir(parents=True, exist_ok=True)
+    if (d / f"{job['id']}.stl").exists():             # it was a miss: its thumbnail shows the original
+        for stale in (f"{job['id']}.stl", 'view-ours.bin', 'thumb.png'):
+            (d / stale).unlink(missing_ok=True)
     view_bin(job['ours'], d / 'view.bin', rep.get('faces', ()))
-    files = [('input.stl', job.get('stl_bytes') or job['stl'].read_bytes()),
-             ('export.step', Path(job['ours']).read_bytes()),
-             ('original.step', Path(job['original']).read_bytes()),
-             ('match.json', json.dumps(rep, indent=1).encode())]
-    with zipfile.ZipFile(d / f"{job['id']}.zip", 'w') as z:
+    write_zip(d / f"{job['id']}.zip",
+              [('input.stl', job.get('stl_bytes') or job['stl'].read_bytes()),
+               ('export.step', Path(job['ours']).read_bytes()),
+               ('original.step', Path(job['original']).read_bytes()),
+               ('match.json', json.dumps(rep, indent=1).encode())])
+    return job['id']
+
+
+def write_zip(path, files):
+    """Fixed dates, so the same files give the same bytes."""
+    with zipfile.ZipFile(path, 'w') as z:
         for name, data in files:
             z.writestr(zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0)), data,
                        compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-    return job['id']
+
+
+def labels_json(labels_dir, pid):
+    """labels.json: the original face of every STL triangle (`triangle_face`, in the STL's order) and each face's
+    surface type as ABC stores it (`face_types`). Faces are numbered 0..n-1, n being the original STEP's face
+    count; the numbering is ABC's feature file's, not the STEP's face order."""
+    import numpy as np
+    fid = np.fromfile(labels_dir / f'{pid}_onshape.fid', np.int32)
+    typ = np.fromfile(labels_dir / f'{pid}_onshape.typ', np.uint8)
+    face_type = np.zeros(int(fid.max()) + 1, np.int64)
+    face_type[fid] = typ                                # every triangle of a face carries its face's type
+    return json.dumps({'face_types': [ABC_TYPES[t] for t in face_type], 'triangle_face': fid.tolist()},
+                      separators=(',', ':')).encode()
+
+
+def original_summary(path):
+    """{'faces', 'types', 'diag_mm'} of an original STEP, step_match's way, for a part with no export."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.Bnd import Bnd_Box
+    from OCP.GeomAdaptor import GeomAdaptor_Surface
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopoDS import TopoDS
+    from step_match import KIND, read_step, shape_map
+    shape = read_step(str(path))
+    types = {}
+    for f in shape_map(shape, TopAbs_FACE):
+        k = KIND.get(GeomAdaptor_Surface(BRep_Tool.Surface_s(TopoDS.Face_s(f))).GetType(), 'other')
+        types[k] = types.get(k, 0) + 1
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape, box)
+    x0, y0, z0, x1, y1, z1 = box.Get()
+    return {'faces': sum(types.values()), 'types': dict(sorted(types.items())),
+            'diag_mm': math.dist((x0, y0, z0), (x1, y1, z1))}
+
+
+def write_miss(site, labels_dir, job, rep):
+    """A one-shot miss's folder: view.bin (the original), view-ours.bin (our export, when ours_viewable), <id>.stl
+    (the input, which its page opens in Untessellator) and <id>.zip (original.step, labels.json, match.json, and
+    export.step when viewable). The same inputs give the same bytes."""
+    pid = job['id']
+    d = site / 'parts' / pid
+    if d.exists() and not (d / f'{pid}.stl').exists():  # it was a match: its thumbnail shows our export
+        (d / 'thumb.png').unlink(missing_ok=True)
+    d.mkdir(parents=True, exist_ok=True)
+    view_bin(str(job['original']), d / 'view.bin')
+    ours = ours_viewable(rep)
+    if ours:
+        view_bin(str(job['ours']), d / 'view-ours.bin', rep.get('faces', ()))
+    else:
+        (d / 'view-ours.bin').unlink(missing_ok=True)
+    stl = job['stl'].read_bytes()
+    if not (d / f'{pid}.stl').exists() or (d / f'{pid}.stl').read_bytes() != stl:
+        (d / f'{pid}.stl').write_bytes(stl)
+    files = [('original.step', Path(job['original']).read_bytes()), ('labels.json', labels_json(labels_dir, pid))]
+    if rep:
+        files.append(('match.json', json.dumps(rep, indent=1).encode()))
+    if ours:
+        files.append(('export.step', Path(job['ours']).read_bytes()))
+    write_zip(d / f'{pid}.zip', files)
+    return pid
+
+
+def missed_row(job, rep, truth, painted):
+    """A gallery.json row for a one-shot miss. `truth` is the original's summary when there is no report;
+    `painted` the id of its matching hand-painted part, if any."""
+    t = (rep or {}).get('truth') or truth
+    o = (rep or {}).get('ours') or {}
+    r = job['row']
+    diff = {k: o['types'].get(k, 0) - t['types'].get(k, 0) for k in KINDS
+            if o and o['types'].get(k, 0) != t['types'].get(k, 0)}
+    groups = {('bspline' if k == 'freeform' else k): v for k, v in (job.get('type_count') or {}).items() if v}
+    row = {'id': job['id'], 'corpus': 'missed', **{k: r[k] for k in ('title', 'credit', 'link', 'mesher')},
+           'triangles': stl_triangles(job['stl'].read_bytes()), 'faces': t['faces'], 'types': t['types'],
+           'reason': reason_key(rep), 'detail': (rep or {}).get('reason') or None,
+           'ours_faces': o.get('faces'), 'ours_types': o.get('types'), 'ours_valid': o.get('valid'),
+           'ours_solids': [t.get('solids'), o.get('solids')] if o else None,
+           'type_diff': diff if o else None, 'types_off': sum(abs(v) for v in diff.values()) if o else None,
+           'groups': r.get('groups'), 'group_types': groups or None, 'ours_view': ours_viewable(rep),
+           'max_dev_mm': (rep or {}).get('max_dev_mm'), 'diag_mm': (rep or {}).get('diag_mm') or t.get('diag_mm'),
+           'tier': r.get('tier'), 'paint_secs': r.get('paint_secs'), 'knit_secs': r.get('knit_secs'),
+           'repaired': r.get('repaired'), 'painted': painted}
+    return {k: v for k, v in row.items() if v is not None}
+
+
+def results_rows(oneshot, reps, truths):
+    """data/results.csv and the corpus's baseline: corpus_score.py's columns, then how the one-shot run went."""
+    rows = []
+    for j in oneshot:
+        rep = reps.get(j['id'])
+        r = result_row(j['id'], rep, truths.get(j['id']))
+        r.update(export_tier=j['row'].get('tier') or '', paint_secs=j['row'].get('paint_secs') or '',
+                 export_secs=j['row'].get('knit_secs') or '', repaired='yes' if j['row'].get('repaired') else '')
+        rows.append(r)
+    return rows
+
+
+def csv_text(rows):
+    import csv
+    out = io.StringIO()
+    w = csv.DictWriter(out, COLUMNS + ['export_tier', 'paint_secs', 'export_secs', 'repaired'], lineterminator='\n')
+    w.writeheader()
+    w.writerows(rows)
+    return out.getvalue()
+
+
+CORPUS_README = """# Untessellator test corpus {name}
+
+{n} parts for testing mesh-to-CAD conversion: each one is a triangle mesh and the CAD part it came from. It is
+the one-shot set of the Untessellator Gallery, https://gallery.untessellator.com/, where you can look at every
+part before downloading.
+
+## What's in it
+
+- `stl/<id>.stl`: the input. Binary STL in millimetres.
+- `original/<id>.step`: the original CAD. A conversion should give this back.
+- `labels/<id>.json`: the original face of every triangle. `triangle_face[i]` is the face of STL triangle `i`,
+  and `face_types[f]` is face `f`'s surface type as ABC stores it (Plane, Cylinder, Cone, Sphere, Torus,
+  Revolution, Extrusion, BSpline, Other). Faces are numbered 0 to n-1, where n is the original STEP's face count.
+  The numbers are ABC's, not the order of the faces in the STEP file.
+- `results-{short}.csv`: how Untessellator did on each part at commit {short}: {matched} of {n} matched.
+  The gallery's `data/results.csv` always has the latest run.
+
+## What counts as a match
+
+A converted STEP matches its original when all of these hold:
+
+1. Same solids: as many solids as the original, each valid and closed.
+2. Same faces: exactly as many faces as the original, with exactly as many of each surface type.
+3. One to one: every face pairs with a face of the same type in the original.
+4. Within 1 µm: every pair is within 0.001 mm of each other, both ways, measured on the trimmed faces. The
+   originals declare an uncertainty of 1e-6 m.
+5. Same volume, to within a 1 µm skin over the whole surface.
+
+## Score your own
+
+1. Convert every `stl/<id>.stl` to `<id>.step` (or `<id>.stp`), all in one folder, with any tool.
+2. In a checkout of https://github.com/h0witzer/Untessellator, with Python 3.10 or later:
+
+       pip install numpy cadquery-ocp
+       python ml/corpus_score.py <this folder> <your folder>
+
+   It prints how many matched, why the rest missed, and which parts changed against `results-{short}.csv`,
+   and writes `results.csv` into your folder.
+
+To run Untessellator itself on every part, in the same checkout after `npm install`:
+
+    for f in <this folder>/stl/*.stl; do node test/studioExport.mjs out "$f" --repair; done
+    python ml/corpus_score.py <this folder> out
+
+That is the gallery's one-shot run: Auto-paint, Export STEP, then Repair and Export STEP again when the first
+export isn't every face analytic. Half the parts take under 15 seconds, and the whole set about 5 hours one part
+at a time.
+
+## About the parts
+
+- They come from the ABC dataset's Onshape exports. None of them was used to train or tune Untessellator.
+- The meshes have evenly sized triangles. STL downloads from most CAD programs have long, thin ones instead.
+- Most faces are planes and cylinders. {freeform} parts have a B-spline, revolved or extruded face, which
+  Untessellator can't yet reproduce exactly.
+
+## Credits
+
+The parts come from the ABC dataset (Koch et al., "ABC: A Big CAD Model Dataset For Geometric Deep Learning",
+CVPR 2019), https://deep-geometry.github.io/abc-dataset/, which collects public Onshape documents. Copyright stays
+with each part's creator, under Onshape's Terms of Use for public documents. The labels come from ABC's feature
+files.
+"""
+
+
+def write_corpus(args, oneshot, reps, truths, engine):
+    """<work>/corpus/untessellator-<name>.zip, the test corpus. Returns (path, bytes)."""
+    rows = results_rows(oneshot, reps, truths)
+    short = (engine or 'unknown')[:7]
+    freeform = sum(1 for j in oneshot
+                   if set(((reps.get(j['id']) or {}).get('truth') or truths.get(j['id']) or {}).get('types', {}))
+                   - {'plane', 'cylinder', 'cone', 'sphere', 'torus'})
+    readme = CORPUS_README.format(name=args.corpus_name, n=len(oneshot), short=short, freeform=freeform,
+                                  matched=sum(1 for r in rows if r['result'] == 'match'))
+    out = args.work / 'corpus' / f'untessellator-{args.corpus_name}.zip'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    top = args.corpus_name
+    with zipfile.ZipFile(out, 'w') as z:
+        def put(name, data):
+            z.writestr(zipfile.ZipInfo(f'{top}/{name}', date_time=(2026, 1, 1, 0, 0, 0)), data,
+                       compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+        put('README.md', readme.encode())
+        put(f'results-{short}.csv', csv_text(rows).encode())
+        for j in oneshot:
+            put(f"stl/{j['id']}.stl", j['stl'].read_bytes())
+            put(f"original/{j['id']}.step", Path(j['original']).read_bytes())
+            put(f"labels/{j['id']}.json", labels_json(args.labels, j['id']))
+    print(f'  corpus: {out} ({out.stat().st_size / 1e6:.0f} MB)')
+    return out, out.stat().st_size
 
 
 def one_shot_types(args, pid):
@@ -400,20 +626,27 @@ def queue_misses(args, misses, n, first=()):
     for m in picked + [m for m in misses if m['id'] not in first]:
         if made >= n - len(waiting) and m['id'] not in first:
             break
-        d = args.painted / m['id']
-        if d.exists():
+        if (args.painted / m['id']).exists():
             continue
-        d.mkdir(parents=True)
-        shutil.copyfile(m['stl'], d / f"{m['id']}.stl")
-        shutil.copyfile(m['original'], d / 'original.step')
-        model, _, part_idx = m['id'].partition('_')
-        (d / 'meta.json').write_text(json.dumps({
-            'title': f'ABC {model} · part {int(part_idx)}', 'mesher': 'Onshape',
-            'credit': 'ABC dataset (Onshape public documents); copyright stays with the creator',
-            'link': 'https://deep-geometry.github.io/abc-dataset/'}, indent=1))
-        (d / 'NOTES.txt').write_text(notes(args, m['id']))
+        make_folder(args, m)
         made += 1
     return made
+
+
+def make_folder(args, m):
+    """<painted>/<id>/ for the one-shot miss m (a misses.json row): <id>.stl, original.step, meta.json, NOTES.txt."""
+    d = args.painted / m['id']
+    d.mkdir(parents=True)
+    shutil.copyfile(m['stl'], d / f"{m['id']}.stl")
+    shutil.copyfile(m['original'], d / 'original.step')
+    model, _, part_idx = m['id'].partition('_')
+    (d / 'meta.json').write_text(json.dumps({
+        'title': f'ABC {model} · part {int(part_idx)}', 'mesher': 'Onshape',
+        'credit': 'ABC dataset (Onshape public documents); copyright stays with the creator',
+        'link': 'https://deep-geometry.github.io/abc-dataset/'}, indent=1))
+    if (args.work / 'match' / f"{m['id']}.json").exists():
+        (d / 'NOTES.txt').write_text(notes(args, m['id']))
+    return d
 
 
 def collect(args, src):
@@ -422,7 +655,14 @@ def collect(args, src):
     Untessellator-report-*.zip becomes report.zip of the one folder whose mesh has the report's input triangle
     count (the import repair's triangles_in; the mesh's count when nothing was repaired). Several folders with
     that count: the one whose STEP was saved last before the report. A file older than the one it would replace
-    is left alone, and a report that fits no folder stays where it is."""
+    is left alone, and a report that fits no folder stays where it is. A one-shot miss (misses.json) with a STEP in
+    src and no folder gets one first: a part opened from its gallery page and exported, picked by hand."""
+    misses = json.loads((args.work / 'misses.json').read_text()) if (args.work / 'misses.json').exists() else []
+    stems = {p.stem.split(' (')[0] for p in src.iterdir() if p.suffix.lower() in ('.stp', '.step')}
+    for m in misses:
+        if m['id'] in stems and not (args.painted / m['id']).exists():
+            make_folder(args, m)
+            print(f"  new painting folder {m['id']} (its STEP is in {src})")
     folders = {d.name: d for d in args.painted.iterdir() if d.is_dir()} if args.painted.exists() else {}
     moved = []
     for pid, d in folders.items():
@@ -531,6 +771,11 @@ def main(argv=None) -> int:
     ap.add_argument('--oneshot-out', type=Path, default=Path('D:/abc-data/lab/gallery/out'))
     ap.add_argument('--originals', type=Path, default=Path('D:/abc-data/step'))
     ap.add_argument('--painted', type=Path, default=Path('D:/abc-data/lab/gallery/painted'))
+    ap.add_argument('--labels', type=Path, default=Path('D:/abc-data/onshape_eval'),
+                    help="the one-shot set's per-triangle labels, <id>_onshape.fid/.typ (ml/export_abc_obj_eval.py)")
+    ap.add_argument('--corpus', action='store_true',
+                    help='also write the test corpus zip into <work>/corpus/ for the gallery release')
+    ap.add_argument('--corpus-name', default='onshape300-v1', help="the corpus's name, also its release tag")
     ap.add_argument('--tol', type=float, default=1e-3,
                     help="largest face-to-face distance, mm (the originals' declared uncertainty)")
     ap.add_argument('--jobs', type=int, default=8)
@@ -562,26 +807,32 @@ def main(argv=None) -> int:
     print(f'  matched {len(exported)} exports in {time.time() - t0:.0f} s')
 
     hits = [j for j in exported if reps[j['id']]['match']]
-    keep = {j['id'] for j in hits}
+    # One-shot misses: every part that ran and didn't match, a part with no STEP as 'no export'. Each gets a page
+    # (the "Not matched yet" tab) with the original's view and its STL, to open in Untessellator and paint.
+    ran = lambda j: j['id'] in reps or Path(j['ours']).with_suffix('.json').exists()
+    missed = [j for j in oneshot if ran(j) and not reps.get(j['id'], {}).get('match')]
+    truths = {j['id']: original_summary(j['original']) for j in missed if 'truth' not in (reps.get(j['id']) or {})}
+    keep = {j['id'] for j in hits} | {j['id'] for j in missed}
     parts = args.site / 'parts'
     if parts.exists():
         for d in parts.iterdir():
             if d.name not in keep:
                 shutil.rmtree(d)
-    new = [j['id'] for j in hits if not (parts / j['id'] / 'thumb.png').exists()]
     with ProcessPoolExecutor(args.jobs) as pool:
         list(pool.map(partial(write_part, args.site), hits, [reps[j['id']] for j in hits]))
+        list(pool.map(partial(write_miss, args.site, args.labels), missed, [reps.get(j['id']) for j in missed]))
+    new = sorted(pid for pid in keep if not (parts / pid / 'thumb.png').exists())
 
+    painted_hits = {j['id'] for j in hits if j['row']['corpus'] == 'painted'}
+    painted_id = lambda name: 'p-' + ''.join(c if c.isalnum() or c in '-_' else '-' for c in name).lower()
     rows = [row_for(j, reps[j['id']]) for j in hits]
+    rows += [missed_row(j, reps.get(j['id']), truths.get(j['id']),
+                        painted_id(j['id']) if painted_id(j['id']) in painted_hits else None) for j in missed]
     for r in rows:
         r['zip_bytes'] = (parts / r['id'] / f"{r['id']}.zip").stat().st_size
+        if r['corpus'] == 'missed':
+            r['stl_bytes'] = (parts / r['id'] / f"{r['id']}.stl").stat().st_size
     rows.sort(key=lambda r: (r['corpus'], -r['faces']))
-
-    def why(rep):
-        first = rep.get('reason', '').split(';')[0]
-        return ('a face is more than the tolerance off' if first.startswith('a face is') else
-                'volume differs' if first.startswith('volume') else
-                'not the same solids' if first.startswith('export is not') else first or 'unknown')
 
     def tally(corpus, jobs):
         """A job with no report yet is pending (one-shot: studioExport hasn't written its <id>.json), or a
@@ -589,11 +840,10 @@ def main(argv=None) -> int:
         misses, pending = {}, 0
         for j in jobs:
             rep = reps.get(j['id'])
-            ran = rep is not None or corpus != 'oneshot' or Path(j['ours']).with_suffix('.json').exists()
-            if not ran:
+            if corpus == 'oneshot' and not ran(j):
                 pending += 1
                 continue
-            key = why(rep) if rep and not rep['match'] else None if rep else 'no export'
+            key = reason_key(rep)
             if key:
                 misses[key] = misses.get(key, 0) + 1
         matched = [j for j in jobs if reps.get(j['id'], {}).get('match')]
@@ -607,14 +857,22 @@ def main(argv=None) -> int:
         'criteria': {'tol_mm': args.tol},
         'corpora': {'oneshot': {**tally('oneshot', oneshot),
                                 'set': 'ABC held-out Onshape exports: 300 parts that no model was trained or tuned on'},
-                    'painted': tally('painted', painted)},
+                    'painted': tally('painted', painted),
+                    'missed': {'parts': len(missed), 'painted': sum(1 for r in rows if r.get('painted'))}},
         'parts': rows,
     }
+    zipped = args.work / 'corpus' / f'untessellator-{args.corpus_name}.zip'
+    if args.corpus:
+        write_corpus(args, oneshot, reps, truths, gallery['engine'])
+    if zipped.exists():
+        gallery['corpus'] = {'name': args.corpus_name, 'parts': len(oneshot), 'bytes': zipped.stat().st_size,
+                             'url': f'https://github.com/{GALLERY_REPO}/releases/download/{args.corpus_name}/{zipped.name}'}
     (args.site / 'data').mkdir(parents=True, exist_ok=True)
     (args.site / 'data' / 'gallery.json').write_text(json.dumps(gallery, indent=1))
+    (args.site / 'data' / 'results.csv').write_text(csv_text(results_rows(oneshot, reps, truths)), encoding='utf-8')
 
     # Closest first: wrong types are what painting fixes, and fewer wrong faces are quicker to fix.
-    misses = [miss_row(j, reps[j['id']]) for j in oneshot if j['id'] in reps and not reps[j['id']]['match']]
+    misses = [miss_row(j, reps.get(j['id']) or {'reason': 'no export'}) for j in missed]
     misses.sort(key=lambda m: (not (m['reason'] or '').startswith('face types differ'), m['types_off'],
                                abs((m['faces'][0] or 0) - (m['faces'][1] or 0)), m['faces'][0] or 0))
     (args.work / 'misses.json').write_text(json.dumps(misses, indent=1))
@@ -627,8 +885,11 @@ def main(argv=None) -> int:
 
     if not args.no_thumbs:
         render_thumbs(args.site, new)
-    for c, v in gallery['corpora'].items():
+    for c in ('oneshot', 'painted'):
+        v = gallery['corpora'][c]
         print(f"  {c:8} matched {v['matched']} of {v['tried']} ({v['exported']} exported)")
+    v = gallery['corpora']['missed']
+    print(f"  missed   {v['parts']} pages, {v['painted']} of them matched by hand since")
     if queued:
         print(f'  {queued} new folders to paint in {args.painted}')
     return 0
