@@ -293,6 +293,78 @@ export function coneApexFromPlanes(g) {
 
 const TRIM_FRACTION = 0.2;
 
+/**
+ * A cone's axis cost alone: the spread of (n . axis), trimmed as fitCone trims it. It depends on the axis only, so
+ * refineAxis ranks a candidate axis by it before fitting the cone: a cone is taken only when its axisCost beats the
+ * best, and that axisCost is this number, so the search takes the same steps with fewer fits.
+ */
+function axisSpread(g, axis) {
+  const { n, N, W } = g;
+  const NA = new Float64Array(n);
+  for (let i = 0; i < n; i++) NA[i] = N[i * 3] * axis[0] + N[i * 3 + 1] * axis[1] + N[i * 3 + 2] * axis[2];
+  return trimmedSpread(NA, W, n);
+}
+
+/**
+ * The weighted variance of `na` (n . axis per facet), without the TRIM_FRACTION furthest from its mean on 8 facets
+ * or more. The kept values are summed nearest the mean first, ties by index.
+ */
+function trimmedSpread(NA, W, n) {
+  let sd = 0, sdd = 0, wSum = 0;
+  for (let i = 0; i < n; i++) { sd += W[i] * NA[i]; sdd += W[i] * NA[i] * NA[i]; wSum += W[i]; }
+  let varNA = Math.max(0, sdd / wSum - (sd / wSum) * (sd / wSum));
+  if (n >= 8) {
+    const mean = sd / wSum;
+    const key = new Float64Array(n);
+    for (let i = 0; i < n; i++) key[i] = Math.abs(NA[i] - mean);
+    const order = orderByKey(key);
+    const keep = Math.max(4, Math.floor(n * (1 - TRIM_FRACTION)));
+    let tw = 0, ts = 0, tss = 0;
+    for (let k = 0; k < keep; k++) {
+      const i = order[k];
+      tw += W[i]; ts += W[i] * NA[i]; tss += W[i] * NA[i] * NA[i];
+    }
+    if (tw > 0) varNA = Math.max(0, tss / tw - (ts / tw) * (ts / tw));
+  }
+  return varNA;
+}
+
+/** Indices 0..n-1 ordered by key, ties by index (what a stable sort by key gives), without a comparator closure. */
+function orderByKey(key) {
+  const n = key.length;
+  const idx = new Uint32Array(n);
+  for (let i = 0; i < n; i++) idx[i] = i;
+  const less = (a, b) => key[a] < key[b] || (key[a] === key[b] && a < b);
+  const stack = [0, n - 1];
+  while (stack.length) {
+    const hi = stack.pop(), lo = stack.pop();
+    if (hi - lo < 16) {
+      for (let i = lo + 1; i <= hi; i++) {
+        const v = idx[i];
+        let j = i - 1;
+        while (j >= lo && less(v, idx[j])) { idx[j + 1] = idx[j]; j--; }
+        idx[j + 1] = v;
+      }
+      continue;
+    }
+    // median of three as the pivot, then Hoare partition
+    const mid = (lo + hi) >> 1;
+    if (less(idx[mid], idx[lo])) { const x = idx[mid]; idx[mid] = idx[lo]; idx[lo] = x; }
+    if (less(idx[hi], idx[lo])) { const x = idx[hi]; idx[hi] = idx[lo]; idx[lo] = x; }
+    if (less(idx[hi], idx[mid])) { const x = idx[hi]; idx[hi] = idx[mid]; idx[mid] = x; }
+    const pivot = idx[mid];
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (less(idx[i], pivot)) i++;
+      while (less(pivot, idx[j])) j--;
+      if (i <= j) { const x = idx[i]; idx[i] = idx[j]; idx[j] = x; i++; j--; }
+    }
+    if (lo < j) stack.push(lo, j);
+    if (i < hi) stack.push(i, hi);
+  }
+  return idx;
+}
+
 export function fitCone(g, axis) {
   const { n, N, W, wSum } = g;                      // facets: exact normals
   const pos = positional(g);                        // vertices: on the surface
@@ -443,7 +515,7 @@ export function fitCone(g, axis) {
   // Positional error, plus how far each facet normal is from the cone's own
   // normal there. See SCORE vs RESIDUAL below for why both are needed.
   const NA = new Float64Array(n);
-  let e = 0, eN = 0, sd = 0, sdd = 0;
+  let e = 0, eN = 0;
   for (let i = 0; i < pos.n; i++) {
     const d = fr.R[i] * ca - fr.Z[i] * sa;
     e += pos.W[i] * d * d;
@@ -460,10 +532,7 @@ export function fitCone(g, axis) {
     eN += W[i] * Math.max(0, 1 - c * c);      // sin^2 of the disagreement angle
 
     // n . axis, whose SPREAD is the real axis discriminator (see below).
-    const na = N[i * 3] * ax[0] + N[i * 3 + 1] * ax[1] + N[i * 3 + 2] * ax[2];
-    NA[i] = na;
-    sd += W[i] * na;
-    sdd += W[i] * na * na;
+    NA[i] = N[i * 3] * ax[0] + N[i * 3 + 1] * ax[1] + N[i * 3 + 2] * ax[2];
   }
 
   // THE AXIS TEST IS THE SPREAD OF (n . axis), NOT THE POSITIONAL RESIDUAL.
@@ -478,8 +547,6 @@ export function fitCone(g, axis) {
   // TRUE one, so a position-only search actively prefers the wrong answer and walks
   // away from a correct Gauss-map seed. Adding the variance term makes the true axis
   // the minimum, which is what it should have been all along.
-  let varNA = Math.max(0, sdd / wSum - (sd / wSum) * (sd / wSum));
-
   // TRIMMED, because a handful of foreign facets otherwise decide the axis.
   //
   // A region proposed by any real segmenter is not perfectly pure. Measured on
@@ -492,18 +559,7 @@ export function fitCone(g, axis) {
   // constant in the sense the earlier AXIS_TRUST was: it only has to exceed the
   // impurity a segmenter realistically leaves behind, and the result is flat across a
   // wide range of values.
-  if (n >= 8) {
-    const mean = sd / wSum;
-    const order = Array.from(NA.subarray(0, n).keys())
-      .sort((i, j) => Math.abs(NA[i] - mean) - Math.abs(NA[j] - mean));
-    const keep = Math.max(4, Math.floor(n * (1 - TRIM_FRACTION)));
-    let tw = 0, ts = 0, tss = 0;
-    for (let k = 0; k < keep; k++) {
-      const i = order[k];
-      tw += W[i]; ts += W[i] * NA[i]; tss += W[i] * NA[i] * NA[i];
-    }
-    if (tw > 0) varNA = Math.max(0, tss / tw - (ts / tw) * (ts / tw));
-  }
+  const varNA = trimmedSpread(NA, W, n);
 
   return {
     type: 'cone',
@@ -1599,7 +1655,7 @@ function axisCost(f) {
  * unit sphere. Derivative-free, so it works identically for cylinders and cones
  * and cannot diverge — each step is accepted only if the residual improves.
  */
-function refineAxis(g, axis0, fitFn, maxIter = 80) {
+function refineAxis(g, axis0, fitFn, maxIter = 80, pre = null) {
   let axis = normalize(axis0);
   let best = fitFn(g, axis);
   let step = 0.2;                        // radians
@@ -1617,6 +1673,11 @@ function refineAxis(g, axis0, fitFn, maxIter = 80) {
         axis[1] + step * (du * t1[1] + dv * t2[1]),
         axis[2] + step * (du * t1[2] + dv * t2[2]),
       ]);
+      // `pre`: the fit's axis cost alone (a cone's axisSpread); a candidate that cannot win is not fitted
+      if (pre) {
+        const c = pre(g, cand);
+        if (Number.isFinite(c) && !(c < cost(best))) continue;
+      }
       const f = fitFn(g, cand);
       if (f && isFinite(f.residual) && cost(f) < cost(best)) {
         best = f; axis = cand; improved = true;
@@ -1679,7 +1740,7 @@ export function fitRegionAs(type, triIndices, facets) {
 
     const found = [];
     for (const seed of axisSeeds(g)) {
-      const r = refineAxis(g, seed, fitFn);
+      const r = refineAxis(g, seed, fitFn, 80, type === 'cone' ? axisSpread : null);
       if (!r || !isFinite(r.residual)) continue;
       found.push(r);
       if (cost(r) < cost(best)) best = r;

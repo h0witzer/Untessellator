@@ -39,7 +39,6 @@ import { compareExports } from '../knit/tiers.js';
 import { distNormal } from '../knit/geometry.js';
 import { capOwners, fitTriangles, projectCapVertices } from './caps.js';
 import { creaseTableFor, creaseFor } from '../regionGrow.js';
-import { seedOrder, autoPaint, AUTO_TANGENT } from '../autoPaint.js';
 import { createPaintClient } from './paintClient.js';
 
 /** The learned face-boundary scorer (ml/edge_train.py), scored once per mesh. */
@@ -55,12 +54,6 @@ const EDGE_MODEL = 'models/edge-boundary.onnx';
  */
 const EDGE_MODEL_V2 = 'models/edge-boundary-v2.onnx';
 const REFINER = 'models/fill-refiner.onnx';
-/**
- * The group-level type model (settings.groupTyper, js/groupType.js): after auto-paint, each new group's
- * export type comes from a learned typer over the fit evidence classifyRegion computes, where its top
- * probability reaches the sidecar's threshold, and from paintCore.typeFinalGroup elsewhere.
- */
-const GROUP_TYPER = 'models/group-typer.onnx';
 /** Plane fills keep the 2 degree crease instead: with the wall they measured worse, not better. */
 const EDGE_WALL_TYPES = ['cylinder', 'cone', 'sphere', 'torus'];
 import { buildMeshModel, bodyEdges, outline } from './meshModel.js';
@@ -168,12 +161,9 @@ const settings = {
   type: 'auto',
   model: MODELS[0].url,
   brushPx: 12,
-  // The fill auto-paint uses per seed; 'model' is what test/autoSeed.mjs measured.
-  autoMethod: 'model',
-  // Auto-paint grows with the curvature-jump wall (autoPaint.AUTO_TANGENT). Off by default: it
-  // recovers more area cleanly on ABC parts but splits faces into many more groups (the watch stand
-  // goes from 66 to 277 new groups), each a merge for the user. Fill menu toggle.
-  autoTangent: false,
+  // Auto-paint's tolerance in model units (the tool row's Tol box): a group is on its surface when every vertex is
+  // within it. null: auto-paint's own, 1e-5 of the part's diagonal (a CAD export's own accuracy).
+  autoTol: null,
   // Stop fills at the learned face boundary (js/edgeWall.js). Measured on held-out parts with the
   // true type declared: clean fills 62 -> 69% OCCT, 48 -> 58% gmsh, with spill 32 -> 17% and
   // 49 -> 34%. Fill menu toggle.
@@ -182,8 +172,6 @@ const settings = {
   // Confirmed through the studio's own path on 40 held-out ABC parts (v7, type chosen automatically):
   // clean single fills 75/63/65/46 -> 83/76/77/51% OCCT / NURBS / gmsh / game-style. Fill menu toggle.
   refine: true,
-  // Type auto-painted groups with the group-level type model (GROUP_TYPER), typeFinalGroup elsewhere.
-  groupTyper: true,
   perspective: ui.LIGHTING.perspectiveByDefault,
   edges: true,
   smooth: false,
@@ -499,6 +487,8 @@ const corner = ui.mountViewCube(shell.stage, {
 // control's data-tb.
 const TOOL_ICONS = { select: 'select', fill: 'bucket', raw: 'brush', erase: 'eraseFill', delete: 'deleteFace' };
 const toolRow = document.getElementById('tools');
+/** The Tol box's choices (the file's units, mm for most): a CAD export's accuracy up to a coarse scan's. */
+const AUTO_TOLS = ['auto', '0.001', '0.005', '0.01', '0.02', '0.05', '0.1', '0.2', '0.5'];
 const typeTip = (type, i) => (type === 'auto' ? `The model picks the surface from the seed (${i + 1})`
   : type === 'freeform' ? `Freeform fill: grows to creases; exported as a B-spline (${i + 1})`
     : type === 'skip' ? `Skip what the import mangled: left out of fitting, auto-paint and the checks; export heals it over with the group around it, or drops a stray shell (${i + 1})`
@@ -506,6 +496,8 @@ const typeTip = (type, i) => (type === 'auto' ? `The model picks the surface fro
 toolRow.innerHTML = `
   <button type="button" class="wb-tool wb-tool--auto" data-tb="autopaint" title="Auto-paint every unpainted face; your groups are left alone (P). Esc stops">${ui.iconMarkup('wand', { className: 'wb-ticon' })}Auto-paint</button>
   <button type="button" class="wb-tool" data-tb="fill-options" title="Fill method, model and options" aria-label="Fill options">${ui.iconMarkup('surface', { className: 'wb-ticon' })}</button>
+  <label class="wb-size wb-tol" for="auto-tol" title="Auto-paint's tolerance, in the file's units: a face is one surface while every vertex is within it. Auto: 1e-5 of the part's size. Raise it for a coarse or rescanned mesh">Tol <input type="text" id="auto-tol" class="mono" list="auto-tol-list" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="auto" value="${settings.autoTol ?? ''}" aria-label="Auto-paint tolerance"></label>
+  <datalist id="auto-tol-list">${AUTO_TOLS.map((v) => `<option value="${v}"></option>`).join('')}</datalist>
   <span class="wb-vsep"></span>
   <div class="wb-tgroup wb-tgroup--tools">${[
     ['select', 'Select', 'Click a face to select its group (V)'],
@@ -535,6 +527,23 @@ for (const [id, icon] of [['open', 'folder'], ['undo', 'undo'], ['redo', 'redo']
   document.getElementById(id).insertAdjacentHTML('afterbegin', ui.iconMarkup(icon, { className: 'wb-ticon' }));
 }
 reportButton.addEventListener('click', () => reportConversion());
+// Tol: empty or "auto" for auto-paint's own; else a positive number (a comma for the decimal point too)
+const autoTolInput = document.getElementById('auto-tol');
+const readAutoTol = () => {
+  const text = autoTolInput.value.trim().toLowerCase().replace(',', '.');
+  if (!text || text === 'auto') return null;
+  const v = Number(text);
+  return Number.isFinite(v) && v > 0 ? v : NaN;
+};
+autoTolInput.addEventListener('input', () => autoTolInput.classList.toggle('wb-bad', Number.isNaN(readAutoTol())));
+autoTolInput.addEventListener('change', () => {
+  const v = readAutoTol();
+  if (Number.isNaN(v)) { say('Tolerance: a number above 0, or empty for auto', true); return; }
+  settings.autoTol = v;
+  if (v === null) autoTolInput.value = '';
+  say(v === null ? 'Auto-paint tolerance: auto (1e-5 of the part\'s size)' : `Auto-paint tolerance: ${v} (the file's units)`);
+});
+autoTolInput.addEventListener('keydown', (event) => { if (event.key === 'Enter') autoTolInput.blur(); });
 document.getElementById('brush-size').addEventListener('input', (event) => {
   settings.brushPx = Number(event.target.value);
   document.getElementById('brush-px').textContent = `${settings.brushPx}px`;
@@ -1019,7 +1028,7 @@ function freeformFill(seed, paintMesh) {
 
 // ── auto-paint ────────────────────────────────────────────────────────────────
 
-/** The paint worker (js/paintWorker.js): fills, edge scoring, seed scores and the group typer run there. */
+/** The paint worker (js/paintWorker.js): fills, edge scoring and auto-paint run there. */
 const painter = createPaintClient();
 
 /**
@@ -1061,16 +1070,23 @@ function coherenceFor(target) {
 }
 
 /**
- * Fill every unpainted face, best seed first, as new groups. Existing groups are never touched, so
- * this works as a first pass or after the user has painted some faces. One undo step; Esc stops
- * and keeps what was painted.
+ * Fill every unpainted face as new groups (js/autoPaint.js, in the paint worker). Existing groups are never touched,
+ * so this works as a first pass or after the user has painted some faces. One undo step; Esc stops: the fills so far
+ * are kept, typed, without the passes that refine them.
  */
-/** The share of auto-paint's progress bar given to painting; typing and fitting the new groups take the rest. */
-const PAINT_SHARE = 0.8;
+/** Auto-paint's progress bar: each phase's share, from where it starts. */
+const AUTO_PHASES = {
+  paint: [0, 0.7, 'painting'], type: [0.7, 0.1, 'typing groups'], refine: [0.8, 0.08, 'refining groups'],
+  join: [0.88, 0.04, 'joining faces on one surface'], smooth: [0.92, 0.03, 'smoothing outlines'],
+  split: [0.95, 0.05, 'splitting freeform groups'],
+};
 
 async function runAutoPaint() {
   if (!mesh) return;
   if (stroke || autoRun) { say('Finish or cancel (Esc) the stroke or auto-paint first', true); return; }
+  const tol = readAutoTol();
+  if (Number.isNaN(tol)) { say('Tolerance: a number above 0, or empty for auto', true); autoTolInput.focus(); return; }
+  settings.autoTol = tol;
   const current = mesh;
   const { store } = current;
   const started = performance.now();
@@ -1079,129 +1095,54 @@ async function runAutoPaint() {
   setActive(null);
   setHover(null);
   busy.start('Auto-painting', {
-    onStop: () => { guard.stop = true; },
+    onStop: () => { guard.stop = true; painter.stopAutoPaint().catch(() => {}); },
     note: 'Your own groups are left alone. Stop keeps the groups found so far.',
   });
   let editOpen = false;
   try {
-    progress('Auto-paint: preparing…');
-    const { mesh: paintMesh } = await preparePaint();
     progress('Auto-paint: scoring seeds…');
+    await preparePaint();   // a group whose fit the worker could not make is fitted here (refit)
+    // a cap the repair added is never painted: it joins the group around it afterwards (caps.js)
     const caps = current.synthetic;
-    const order = seedOrder(await coherenceFor(current), paintMesh.facets).filter((t) => !caps?.[t]);   // a cap seeds nothing
-    if (autoRun.stop || mesh !== current) return;
-    const extended = MODELS.find((m) => m.url === settings.model)?.features === 'v6';
-    const refineUrl = await refineUrlFor(current);
-    const created = [];
-    const uiClock = { panel: 0, yield: performance.now() };
-    // The bar: painting is the first PAINT_SHARE of it, by triangles claimed (autoPaint counts the unpainted,
-    // non-degenerate ones); typing the new groups the rest (on a 37,000-triangle part, 122 s and 28 s).
-    let free0 = 0;
-    for (let t = 0; t < store.owner.length; t++) if (store.owner[t] < 0 && !paintMesh.facets.degenerate[t]) free0++;
+    const result = await painter.autoPaint(current, store.owner, caps, tol, ({ phase, done, of }) => {
+      const [from, share, label] = AUTO_PHASES[phase] ?? [0, 0, phase];
+      const text = phase === 'paint' ? `Auto-paint: ${done.toLocaleString()} of ${of.toLocaleString()} triangles painted`
+        : phase === 'type' ? `Auto-paint: typing groups… ${done} of ${of}` : `Auto-paint: ${label}…`;
+      progress(text, from + share * (of ? done / of : 0));
+    });
+    if (mesh !== current) throw new Error('another mesh was opened');
     store.begin();
     editOpen = true;
-    let lastSeed = -1;                            // autoPaint calls onSegment right after its seed's fill
-    const result = await autoPaint({
-      facets: paintMesh.facets,
-      order,
-      owner: store.owner,
-      fill: (seed, taken) => {
-        lastSeed = seed;
-        return painter.fill(current, seed, {
-          method: settings.autoMethod, type: 'auto', modelUrl: settings.model, taken, extended, reportFit: false,
-          wall: settings.edgeWall, grow: settings.autoTangent ? { tangent: AUTO_TANGENT } : {}, refineUrl,
-        });
-      },
-      onSegment: async (claim, out) => {
-        const group = store.create(out.fitter ?? null);
-        for (const t of claim) store.assign(t, group.id);
-        created.push(group.id);
-        current.origins.set(group.id, { by: 'auto-paint', seed: lastSeed, predicted: out.predicted ?? null,
-          confidence: out.confidence ?? null, fill: out.fitter ?? null, claimed: claim.size });
-        flushChanged();
-        // On a clock, not per group: the panel holds a row per group and a yield costs a timer
-        // tick, and a low-poly mesh makes thousands of groups.
-        const now = performance.now();
-        if (now - uiClock.panel > 750) { refreshPanel(); uiClock.panel = now; }
-        if (now - uiClock.yield > 40) {
-          await new Promise((resolve) => setTimeout(resolve, 0));   // let a frame show the new groups
-          uiClock.yield = performance.now();
-        }
-        return group.id;
-      },
-      // Every claim is kept: a flat rectangle is often exactly two triangles, and dropping groups
-      // under three triangles threw away real faces (area clean 78 -> 69% on OCCT meshes).
-      minKeep: 1,
-      // Unpainted islands of up to 8 triangles left inside a face join the neighbouring new group.
-      adjacency: paintMesh.adjacency,
-      absorbUpTo: 8,
-      onAbsorb: async (island, id) => {
-        for (const t of island) store.assign(t, id);
-        flushChanged();
-      },
-      onDiscard: async (claim, id) => {
-        for (const t of claim) store.assign(t, -1);
-        created.splice(created.indexOf(id), 1);
-        flushChanged();
-      },
-      shouldStop: () => autoRun.stop || mesh !== current,
-      onProgress: ({ segments, free }) => progress(`Auto-paint: ${segments} groups · ${free.toLocaleString()} triangles left`,
-        PAINT_SHARE * (free0 ? 1 - free / free0 : 1)),
+    const ids = result.groups.map((g) => {
+      const group = store.create(g.type);
+      for (const t of g.tris) store.assign(t, group.id);
+      current.origins.set(group.id, { by: 'auto-paint', fill: g.painted, typedBy: g.typedBy, claimed: g.tris.length,
+        supergroup: g.supergroup });
+      return group.id;
     });
-    // Freeform faces back into one group each (js/freeformMerge.js): auto-paint knows only primitives and
-    // carves a B-spline face into many. Only this run's groups, and only on a part made mostly of such
-    // faces; the joined groups stay untyped, so the export fits them a B-spline. Part of the undo step.
-    // The merge, typing and fitting run in the paint worker: on a 14,000-triangle part they took 20 s of the page's
-    // thread, the merge 9 s of it in one piece.
-    progress('Auto-paint: joining freeform pieces…', PAINT_SHARE);
-    const merged = await painter.freeformMerge(current, store.owner, created);
-    if (mesh !== current) throw new Error('another mesh was opened');
-    const joined = merged.owner, freeform = new Set(merged.freeform);
-    for (let t = 0; t < joined.length; t++) if (joined[t] !== store.owner[t]) store.assign(t, joined[t]);
-    // Caps the repair added join the group around them (caps.js), whatever the fills made of them.
+    // Caps the repair added join the group around them (caps.js).
     for (const [t, id] of capOwners(store.owner, caps, current.model.neighbours)) store.assign(t, id);
     flushChanged();
-    // One pass over the mesh for every new group's triangles, not one pass per group. Typing and fitting see
-    // the input's own triangles: a flat cap would make a curved group inexact.
-    const byGroup = new Map(created.map((id) => [id, new Set()]));
-    for (let t = 0; t < store.owner.length; t++) if (!caps?.[t]) byGroup.get(store.owner[t])?.add(t);
-    for (const [id, tris] of byGroup) if (!tris.size) byGroup.delete(id);
-    // Each finished group's export type (paintCore.typeFinalGroup): untyped groups get one, and a group
-    // a simpler or truer primitive fits exactly takes it; freeform groups stay untyped. The learned typer
-    // decides where it is confident; it needs groups of 3 or more triangles. A model that fails to load
-    // leaves every group to typeFinalGroup, as before.
-    progress('Auto-paint: typing groups…', PAINT_SHARE);
-    const typerUrl = settings.groupTyper ? GROUP_TYPER : null;
-    // the bar's typing share: the typer's evidence for each group, then each group's type and fit
-    const typingDone = (from, share, k) => PAINT_SHARE + (1 - PAINT_SHARE) * (from + share * k / Math.max(1, byGroup.size));
-    const results = await painter.typeGroups(current,
-      [...byGroup].map(([id, tris]) => ({ id, tris: Int32Array.from(tris), type: store.groups.get(id).type ?? null, freeform: freeform.has(id) })),
-      typerUrl,
-      ({ phase, done, of }) => (phase === 'weigh'
-        ? busy.step(`Weighing each group's type… ${done} of ${of}`, typingDone(0, 0.5, done))
-        : busy.step(`Typing and fitting groups… ${done} of ${of}`, typerUrl ? typingDone(0.5, 0.5, done) : typingDone(0, 1, done))));
-    if (mesh !== current) throw new Error('another mesh was opened');
-    for (const r of results) {
-      const group = store.groups.get(r.id);
-      const origin = current.origins.get(r.id);
-      group.type = r.type;
-      if (origin) {
-        origin.typedBy = r.typedBy;
-        if (r.typer) origin.typer = r.typer;
-      }
-      refit(r.id, byGroup.get(r.id), r.fit);
-    }
-    store.commit(`Auto-paint ${result.segments} groups`);
+    // each group's fit, as the worker made it on the input's own triangles; a supergroup's members share its surface
+    result.groups.forEach((g, i) => {
+      const fitted = g.params ? { params: g.params, relResidual: g.relResidual } : null;
+      refit(ids[i], new Set(g.tris), fitted);
+    });
+    store.commit(`Auto-paint ${result.groups.length} groups`);
     editOpen = false;
     // counted now, not from the run: caps the repair added were placed after it
     let free = 0;
     for (let t = 0; t < store.owner.length; t++) if (store.owner[t] < 0) free++;
-    const left = free > 0 ? ` · ${free.toLocaleString()} triangles left unpainted` : '';
+    const freeform = result.groups.filter((g) => !g.type).length;
     // for the conversion report (report.js)
-    current.autoPaint = { secs: (performance.now() - started) / 1000, groups: byGroup.size, freeform: freeform.size,
-                          unpainted: free, stopped: !!result.stopped };
-    const ff = freeform.size ? ` (${freeform.size} freeform, joined from ${result.segments})` : '';
-    say(`Auto-paint ${result.stopped ? 'stopped' : 'done'}: ${byGroup.size} new groups${ff}${left}`);
+    current.autoPaint = { secs: (performance.now() - started) / 1000, groups: result.groups.length, freeform,
+                          supergroups: result.supergroups.length, joined: result.joined, unpainted: free,
+                          stopped: !!result.stopped, tol, tolerance: result.tolerance };
+    const left = free > 0 ? ` · ${free.toLocaleString()} triangles left unpainted` : '';
+    const ff = freeform ? ` (${freeform} freeform)` : '';
+    const sg = result.supergroups.length ? ` · ${result.supergroups.length} surfaces shared by several groups` : '';
+    say(`Auto-paint ${result.stopped ? 'stopped' : 'done'} to ${tol === null ? 'auto ' : ''}tolerance ${result.tolerance.toPrecision(2)}: `
+      + `${result.groups.length} new groups${ff}${sg}${left}`);
   } catch (error) {
     console.error(error);
     if (editOpen) { store.commit('Auto-paint (interrupted)'); editOpen = false; }
@@ -4042,15 +3983,6 @@ function fillMenu() {
           : 'Fills use the first pass only, with boundary model v1');
       },
     },
-    {
-      id: 'autoTangent', label: 'Auto-paint stops at curvature changes', checked: settings.autoTangent,
-      onSelect: () => {
-        settings.autoTangent = !settings.autoTangent;
-        say(settings.autoTangent
-          ? 'Auto-paint stops at curvature changes: cleaner faces, many more groups to merge'
-          : 'Auto-paint grows across curvature changes');
-      },
-    },
     { separator: true },
     {
       id: 'repair', label: 'Repair meshes as they open', checked: settings.repair,
@@ -4207,8 +4139,8 @@ window.addEventListener('keydown', (event) => {
   else if (mod && key === 'y') { event.preventDefault(); redo(); }
   else if (mod && key === 'o') { event.preventDefault(); fileInput.click(); }
   else if (event.key === 'Escape') {
-    if (autoRun) autoRun.stop = true;
-    else if (busy.onStop) busy.onStop();
+    if (busy.onStop) busy.onStop();   // auto-paint's tells the paint worker
+    else if (autoRun) autoRun.stop = true;
     else if (previewing) hideResult();
     else cancelStroke();
   }

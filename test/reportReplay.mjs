@@ -44,8 +44,8 @@ const faces = ex?.faces ?? {};
 console.log(`report     ${report.created}  ${report.page}  ${report.browser}`);
 console.log(`mesh       ${n(report.mesh.triangles)} triangles, fingerprint ${report.mesh.fingerprint?.slice(0, 16) ?? '-'}, ` +
   `mesh ${report.mesh.included ? 'included' : 'not included'}`);
-console.log(`fill       model ${report.settings.model}, method ${report.settings.autoMethod}, refine ${report.settings.refine}, ` +
-  `boundary wall ${report.settings.edgeWall}, group typer ${report.settings.groupTyper}`);
+console.log(`fill       model ${report.settings.model}, method ${report.settings.method}, refine ${report.settings.refine}, ` +
+  `boundary wall ${report.settings.edgeWall}`);
 const ap = report.autoPaint;
 console.log(`auto-paint ${ap ? `${ap.secs.toFixed(0)} s, ${n(ap.groups)} groups, ${ap.freeform} freeform, ${n(ap.unpainted)} unpainted` : 'not run'}`);
 console.log(`check      ${report.check ? `${report.check.flagged} groups flagged${report.check.mesh ? `; mesh: ${report.check.mesh}` : ''}` : 'not run'}`);

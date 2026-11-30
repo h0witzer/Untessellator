@@ -57,7 +57,8 @@ function browserName() {
  *   repaired    the repair's changes, as the studio words them
  *   model       the seed model's label
  *   settings    the studio's settings object
- *   autoPaint   { secs, groups, freeform, unpainted, stopped } from the last auto-paint, or null
+ *   autoPaint   { secs, groups, freeform, supergroups, joined, unpainted, stopped, tol, tolerance } from the last
+ *               auto-paint (tol: the Tol box, null for auto; tolerance: the one it used, model units), or null
  *   groups      the face groups now, as { type, count } (type null: untyped, exported as a B-spline or facets)
  *   painted     triangles in any group
  *   check       the export check's last flags ({ groups: [[id, reasons]], mesh }), or null
@@ -73,11 +74,14 @@ export function conversionNumbers({ triangles, repaired, model, settings, autoPa
   if (!triangles) return [...lines, 'mesh: none open'].join('\n');
   lines.push(`mesh: ${n(triangles)} triangles${repaired.length ? `; repaired: ${repaired.join(', ')}` : ''}`);
   const on = (x) => (x ? 'on' : 'off');
-  lines.push(`fill: model ${model}, method ${settings.autoMethod}, refined fills ${on(settings.refine)}, ` +
-    `boundary wall ${on(settings.edgeWall)}, group typer ${on(settings.groupTyper)}, curvature wall ${on(settings.autoTangent)}`);
+  lines.push(`fill: model ${model}, method ${settings.method}, refined fills ${on(settings.refine)}, ` +
+    `boundary wall ${on(settings.edgeWall)}`);
   lines.push(autoPaint
     ? `auto-paint: ${autoPaint.stopped ? 'stopped' : 'done'} in ${autoPaint.secs.toFixed(0)} s, ${n(autoPaint.groups)} new groups` +
-      `${autoPaint.freeform ? ` (${autoPaint.freeform} freeform)` : ''}, ${n(autoPaint.unpainted)} triangles left unpainted`
+      `${autoPaint.freeform ? ` (${autoPaint.freeform} freeform)` : ''}` +
+      `${autoPaint.supergroups ? `, ${n(autoPaint.supergroups)} supergroups` : ''}` +
+      `${autoPaint.joined ? `, ${n(autoPaint.joined)} joined into a neighbour` : ''}, ${n(autoPaint.unpainted)} triangles left unpainted` +
+      `${autoPaint.tolerance ? `, tolerance ${autoPaint.tolerance.toPrecision(2)}${autoPaint.tol == null ? ' (auto)' : ''}` : ''}`
     : 'auto-paint: not run');
   const byType = new Map();
   let single = 0;
