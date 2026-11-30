@@ -123,8 +123,8 @@ export function gather(triIndices, facets) {
 
 /** Positional sample set: welded vertices when available, facet centroids otherwise. */
 function positional(g) {
-  return g.vn ? { n: g.vn, P: g.VP, W: g.VW, wSum: g.VW.reduce((a, b) => a + b, 0) }
-              : { n: g.n, P: g.P, W: g.W, wSum: g.wSum };
+  return g.positional ??= g.vn ? { n: g.vn, P: g.VP, W: g.VW, wSum: g.VW.reduce((a, b) => a + b, 0) }
+                               : { n: g.n, P: g.P, W: g.W, wSum: g.wSum };
 }
 
 /** Area-weighted mean of a flat vec3 array. */
@@ -176,21 +176,12 @@ function fitPlane(g) {
   return { type: 'plane', params: { origin, normal }, residual: Math.sqrt(e / wSum) };
 }
 
-/** Axial coordinate + radial distance of every facet centroid about an axis. */
-function axialFrame(g, axis, origin) {
-  const { n, P } = g.P ? g : positional(g);
-  const Z = new Float64Array(n);
-  const R = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    const dx = P[i * 3] - origin[0];
-    const dy = P[i * 3 + 1] - origin[1];
-    const dz = P[i * 3 + 2] - origin[2];
-    const z = dx * axis[0] + dy * axis[1] + dz * axis[2];
-    const rx = dx - z * axis[0], ry = dy - z * axis[1], rz = dz - z * axis[2];
-    Z[i] = z;
-    R[i] = Math.sqrt(rx * rx + ry * ry + rz * rz);
-  }
-  return { Z, R };
+/** Axial coordinate and distance from the axis of point i of flat array P. */
+function axial(P, i, axis, origin) {
+  const dx = P[i * 3] - origin[0], dy = P[i * 3 + 1] - origin[1], dz = P[i * 3 + 2] - origin[2];
+  const z = dx * axis[0] + dy * axis[1] + dz * axis[2];
+  const rx = dx - z * axis[0], ry = dy - z * axis[1], rz = dz - z * axis[2];
+  return [z, Math.sqrt(rx * rx + ry * ry + rz * rz)];
 }
 
 function fitCylinder(g, axis) {
@@ -307,7 +298,8 @@ function axisSpread(g, axis) {
 
 /**
  * The weighted variance of `na` (n . axis per facet), without the TRIM_FRACTION furthest from its mean on 8 facets
- * or more. The kept values are summed nearest the mean first, ties by index.
+ * or more: the `keep` nearest the mean (ties in index order), selected rather than sorted and summed in index order,
+ * as untessellator-rs's axis_spread does.
  */
 function trimmedSpread(NA, W, n) {
   let sd = 0, sdd = 0, wSum = 0;
@@ -315,13 +307,17 @@ function trimmedSpread(NA, W, n) {
   let varNA = Math.max(0, sdd / wSum - (sd / wSum) * (sd / wSum));
   if (n >= 8) {
     const mean = sd / wSum;
-    const key = new Float64Array(n);
-    for (let i = 0; i < n; i++) key[i] = Math.abs(NA[i] - mean);
-    const order = orderByKey(key);
+    const off = new Float64Array(n);
+    for (let i = 0; i < n; i++) off[i] = Math.abs(NA[i] - mean);
     const keep = Math.max(4, Math.floor(n * (1 - TRIM_FRACTION)));
+    const last = nthSmallest(off.slice(), keep - 1);
+    let ties = keep;
+    for (let i = 0; i < n; i++) if (off[i] < last) ties--;
     let tw = 0, ts = 0, tss = 0;
-    for (let k = 0; k < keep; k++) {
-      const i = order[k];
+    for (let i = 0; i < n; i++) {
+      const o = off[i];
+      if (o > last || (o === last && ties === 0)) continue;
+      if (o === last) ties--;
       tw += W[i]; ts += W[i] * NA[i]; tss += W[i] * NA[i] * NA[i];
     }
     if (tw > 0) varNA = Math.max(0, tss / tw - (ts / tw) * (ts / tw));
@@ -329,46 +325,72 @@ function trimmedSpread(NA, W, n) {
   return varNA;
 }
 
-/** Indices 0..n-1 ordered by key, ties by index (what a stable sort by key gives), without a comparator closure. */
-function orderByKey(key) {
-  const n = key.length;
-  const idx = new Uint32Array(n);
-  for (let i = 0; i < n; i++) idx[i] = i;
-  const less = (a, b) => key[a] < key[b] || (key[a] === key[b] && a < b);
-  const stack = [0, n - 1];
-  while (stack.length) {
-    const hi = stack.pop(), lo = stack.pop();
-    if (hi - lo < 16) {
-      for (let i = lo + 1; i <= hi; i++) {
-        const v = idx[i];
-        let j = i - 1;
-        while (j >= lo && less(v, idx[j])) { idx[j + 1] = idx[j]; j--; }
-        idx[j + 1] = v;
-      }
-      continue;
-    }
-    // median of three as the pivot, then Hoare partition
+/** The k-th smallest of `a` (0-based), reordering `a`: quickselect, median of three. */
+function nthSmallest(a, k) {
+  let lo = 0, hi = a.length - 1;
+  while (hi > lo) {
     const mid = (lo + hi) >> 1;
-    if (less(idx[mid], idx[lo])) { const x = idx[mid]; idx[mid] = idx[lo]; idx[lo] = x; }
-    if (less(idx[hi], idx[lo])) { const x = idx[hi]; idx[hi] = idx[lo]; idx[lo] = x; }
-    if (less(idx[hi], idx[mid])) { const x = idx[hi]; idx[hi] = idx[mid]; idx[mid] = x; }
-    const pivot = idx[mid];
+    if (a[mid] < a[lo]) { const x = a[mid]; a[mid] = a[lo]; a[lo] = x; }
+    if (a[hi] < a[lo]) { const x = a[hi]; a[hi] = a[lo]; a[lo] = x; }
+    if (a[hi] < a[mid]) { const x = a[hi]; a[hi] = a[mid]; a[mid] = x; }
+    const pivot = a[mid];
     let i = lo, j = hi;
     while (i <= j) {
-      while (less(idx[i], pivot)) i++;
-      while (less(pivot, idx[j])) j--;
-      if (i <= j) { const x = idx[i]; idx[i] = idx[j]; idx[j] = x; i++; j--; }
+      while (a[i] < pivot) i++;
+      while (pivot < a[j]) j--;
+      if (i <= j) { const x = a[i]; a[i] = a[j]; a[j] = x; i++; j--; }
     }
-    if (lo < j) stack.push(lo, j);
-    if (i < hi) stack.push(i, hi);
+    if (k <= j) hi = j;
+    else if (k >= i) lo = i;
+    else return a[k];
   }
-  return idx;
+  return a[k];
 }
 
-export function fitCone(g, axis) {
+/**
+ * What a cone fit needs of a region whatever the axis, found once per region (g.cone): its centre, the point its
+ * facets' tangent planes pass through and how nearly they do (x the extent), and its spread round the centre.
+ */
+function coneBase(g) {
+  const { n, N, W } = g;
+  const pos = positional(g);
+  const origin = weightedMean3(pos.P, pos.W, pos.n, pos.wSum);
+  const planeApex = coneApexFromPlanes(g);
+  // GATE THE VERTEX ESTIMATE ON WHETHER THE PLANES ACTUALLY CONCUR (fitCone).
+  let concur = Infinity;
+  if (planeApex) {
+    const gp = g.P;
+    let acc = 0, accw = 0, ext = 0;
+    for (let i = 0; i < n; i++) {
+      acc += W[i] * Math.abs(
+        N[i * 3] * (planeApex[0] - gp[i * 3]) +
+        N[i * 3 + 1] * (planeApex[1] - gp[i * 3 + 1]) +
+        N[i * 3 + 2] * (planeApex[2] - gp[i * 3 + 2]));
+      accw += W[i];
+      const dx = gp[i * 3] - origin[0], dy = gp[i * 3 + 1] - origin[1], dz = gp[i * 3 + 2] - origin[2];
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (d > ext) ext = d;
+    }
+    if (accw > 0 && ext > 0) concur = (acc / accw) / ext;
+  }
+  // Region scale, so the angular term of the score lands in the same units as distance.
+  let s2 = 0;
+  for (let i = 0; i < pos.n; i++) {
+    const dx = pos.P[i * 3] - origin[0], dy = pos.P[i * 3 + 1] - origin[1],
+          dz = pos.P[i * 3 + 2] - origin[2];
+    s2 += pos.W[i] * (dx * dx + dy * dy + dz * dz);
+  }
+  return { origin, planeApex, concur, scale: Math.sqrt(s2 / pos.wSum) || 1 };
+}
+
+/**
+ * The cone round `axis` that best explains region `g`. `spread`: axisSpread(g, axis), when the caller (refineAxis)
+ * has it; it is the same for -axis.
+ */
+export function fitCone(g, axis, spread = null) {
   const { n, N, W, wSum } = g;                      // facets: exact normals
   const pos = positional(g);                        // vertices: on the surface
-  const origin = weightedMean3(pos.P, pos.W, pos.n, pos.wSum);
+  const { origin, planeApex, concur, scale } = g.cone ??= coneBase(g);
 
   // HALF-ANGLE FROM THE NORMALS, not from an R-vs-Z regression.
   //
@@ -407,8 +429,6 @@ export function fitCone(g, axis) {
   }
   const angles = [Math.asin(Math.min(1, Math.max(0, sAbs / wSum)))];
 
-  const planeApex = coneApexFromPlanes(g);
-
   // GATE THE VERTEX ESTIMATE ON WHETHER THE PLANES ACTUALLY CONCUR.
   //
   // It is only exact when the mesh really is an inscribed tessellation of a cone, with
@@ -425,25 +445,7 @@ export function fitCone(g, axis) {
   // Three orders of magnitude of daylight, so the exact cut hardly matters; 1e-4 sits in
   // the gap. Without this gate the vertex estimate is offered everywhere and the
   // residual picks it on the 45 deg cone, giving 47.08 where the normals give 44.98.
-  let concur = Infinity;
-  if (planeApex) {
-    const gp = g.P;
-    let acc = 0, accw = 0;
-    for (let i = 0; i < n; i++) {
-      acc += W[i] * Math.abs(
-        N[i * 3] * (planeApex[0] - gp[i * 3]) +
-        N[i * 3 + 1] * (planeApex[1] - gp[i * 3 + 1]) +
-        N[i * 3 + 2] * (planeApex[2] - gp[i * 3 + 2]));
-      accw += W[i];
-    }
-    let ext = 0;
-    for (let i = 0; i < n; i++) {
-      const d = norm(sub([gp[i * 3], gp[i * 3 + 1], gp[i * 3 + 2]], origin));
-      if (d > ext) ext = d;
-    }
-    if (accw > 0 && ext > 0) concur = (acc / accw) / ext;
-  }
-
+  // (concur: coneBase)
   if (planeApex && pos.n >= 3 && concur < 1e-4) {
     for (const sgn of [1, -1]) {
       let acc = 0, accw = 0;
@@ -476,50 +478,39 @@ export function fitCone(g, axis) {
   // measured 1.4e-9 on a 59 deg cone) and the axial average as a fallback for when the
   // plane system is ill-conditioned on a narrow arc. Both are scored below.
 
+    const ca = Math.cos(cand), sa = Math.sin(cand);
   for (const sg of [1, -1]) {
     const cnd = [axis[0] * sg, axis[1] * sg, axis[2] * sg];
-    const fr = axialFrame(pos, cnd, origin);
     // On the cone, R = tan(a) * (Z - z0), so each sample votes for an apex position.
     let z0 = 0;
-    for (let i = 0; i < pos.n; i++) z0 += pos.W[i] * (fr.Z[i] - fr.R[i] / tanA);
+    for (let i = 0; i < pos.n; i++) {
+      const [z, r] = axial(pos.P, i, cnd, origin);
+      z0 += pos.W[i] * (z - r / tanA);
+    }
     z0 /= pos.wSum;
     const axialApex = [origin[0] + z0 * cnd[0], origin[1] + z0 * cnd[1],
                        origin[2] + z0 * cnd[2]];
     for (const ap of (planeApex ? [planeApex, axialApex] : [axialApex])) {
-      const ca = Math.cos(cand), sa = Math.sin(cand);
-      const f2 = axialFrame(pos, cnd, ap);
-    let e = 0;
-    for (let i = 0; i < pos.n; i++) {
-      const d = f2.R[i] * ca - f2.Z[i] * sa;
-      e += pos.W[i] * d * d;
-    }
+      let e = 0;
+      for (let i = 0; i < pos.n; i++) {
+        const [z, r] = axial(pos.P, i, cnd, ap);
+        const d = r * ca - z * sa;
+        e += pos.W[i] * d * d;
+      }
       if (e < bestCost) { bestCost = e; ax = cnd; apex = ap; halfAngle = cand; }
     }
     }
   }
   if (!apex || !isFinite(apex[0]) || halfAngle === null) return null;
 
-  // Perpendicular distance from (r, z) to the cone surface in the half-plane.
+  // Perpendicular distance from (r, z) to the cone surface in the half-plane: the best candidate's, summed above.
   const ca = Math.cos(halfAngle), sa = Math.sin(halfAngle);
-  const fr = axialFrame(pos, ax, apex);
-
-  // Region scale, so the angular term below lands in the same units as distance.
-  let s2 = 0;
-  for (let i = 0; i < pos.n; i++) {
-    const dx = pos.P[i * 3] - origin[0], dy = pos.P[i * 3 + 1] - origin[1],
-          dz = pos.P[i * 3 + 2] - origin[2];
-    s2 += pos.W[i] * (dx * dx + dy * dy + dz * dz);
-  }
-  const scale = Math.sqrt(s2 / pos.wSum) || 1;
+  const e = bestCost;
 
   // Positional error, plus how far each facet normal is from the cone's own
   // normal there. See SCORE vs RESIDUAL below for why both are needed.
-  const NA = new Float64Array(n);
-  let e = 0, eN = 0;
-  for (let i = 0; i < pos.n; i++) {
-    const d = fr.R[i] * ca - fr.Z[i] * sa;
-    e += pos.W[i] * d * d;
-  }
+  const NA = spread === null ? new Float64Array(n) : null;
+  let eN = 0;
   const { P } = g;
   for (let i = 0; i < n; i++) {
     const px = P[i * 3] - apex[0], py = P[i * 3 + 1] - apex[1], pz = P[i * 3 + 2] - apex[2];
@@ -532,7 +523,7 @@ export function fitCone(g, axis) {
     eN += W[i] * Math.max(0, 1 - c * c);      // sin^2 of the disagreement angle
 
     // n . axis, whose SPREAD is the real axis discriminator (see below).
-    NA[i] = N[i * 3] * ax[0] + N[i * 3 + 1] * ax[1] + N[i * 3 + 2] * ax[2];
+    if (NA) NA[i] = N[i * 3] * ax[0] + N[i * 3 + 1] * ax[1] + N[i * 3 + 2] * ax[2];
   }
 
   // THE AXIS TEST IS THE SPREAD OF (n . axis), NOT THE POSITIONAL RESIDUAL.
@@ -559,11 +550,11 @@ export function fitCone(g, axis) {
   // constant in the sense the earlier AXIS_TRUST was: it only has to exceed the
   // impurity a segmenter realistically leaves behind, and the result is flat across a
   // wide range of values.
-  const varNA = trimmedSpread(NA, W, n);
+  const varNA = NA ? trimmedSpread(NA, W, n) : spread;
 
   return {
     type: 'cone',
-    params: { axis: ax, apex, halfAngle },
+    params: { axis: ax, apex: apex.slice(), halfAngle },   // apex may be the region's cached plane apex
     residual: Math.sqrt(e / wSum),
     score: Math.sqrt(e / pos.wSum + scale * scale * (eN / wSum)),
     // The axis is chosen by this alone — see above. Exact, and free of any weight.
@@ -887,42 +878,19 @@ function fitTorus(g) {
 // the truth when the vertices are on the surface, so where the start is in the basin the
 // refinement converges to it regardless of how the start was obtained.
 
-/** Gaussian elimination with partial pivoting on a small dense system. */
-function solveN(A, b) {
-  const k = b.length;
-  const M = A.map((row, i) => [...row, b[i]]);
-  for (let c = 0; c < k; c++) {
-    let p = c;
-    for (let r = c + 1; r < k; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
-    if (!(Math.abs(M[p][c]) > 1e-300)) return null;
-    if (p !== c) { const t = M[c]; M[c] = M[p]; M[p] = t; }
-    for (let r = c + 1; r < k; r++) {
-      const f = M[r][c] / M[c][c];
-      if (f === 0) continue;
-      for (let j = c; j <= k; j++) M[r][j] -= f * M[c][j];
-    }
-  }
-  const x = new Array(k);
-  for (let i = k - 1; i >= 0; i--) {
-    let s = M[i][k];
-    for (let j = i + 1; j < k; j++) s -= M[i][j] * x[j];
-    x[i] = s / M[i][i];
-  }
-  return x.every(Number.isFinite) ? x : null;
-}
-
 /**
- * Levenberg-Marquardt with a forward-difference Jacobian.
+ * Levenberg-Marquardt with a forward-difference Jacobian. Its work arrays are made once per call, not per step
+ * (untessellator-rs's on the stack): the same steps, without the garbage.
  *
  * @param {number[]} x0      start
  * @param {number} m         residual count
- * @param {(x:number[], out:Float64Array)=>void} resid   fills out with WEIGHTED residuals
+ * @param {(x:Float64Array, out:Float64Array)=>void} resid   fills out with WEIGHTED residuals
  * @param {number[]} steps   finite-difference step per parameter
  * @returns {{x:number[], cost:number}|null}  cost = sum of squared weighted residuals
  */
 function levenbergMarquardt(x0, m, resid, steps, maxIter = 100) {
   const k = x0.length;
-  let x = [...x0];
+  let x = Float64Array.from(x0);
   let f = new Float64Array(m);
   resid(x, f);
   const sumSq = (v) => { let s = 0; for (let i = 0; i < m; i++) s += v[i] * v[i]; return s; };
@@ -931,44 +899,52 @@ function levenbergMarquardt(x0, m, resid, steps, maxIter = 100) {
   const J = new Float64Array(m * k);
   const fp = new Float64Array(m);
   let fn = new Float64Array(m);
+  const xp = new Float64Array(k);
+  let xn = new Float64Array(k);
+  const A = new Float64Array(k * k), g = new Float64Array(k);
+  const M = new Float64Array(k * (k + 1)), dx = new Float64Array(k);
   let lam = 1e-3;
 
   for (let it = 0; it < maxIter && cost > 0; it++) {
     for (let j = 0; j < k; j++) {
-      const xp = [...x];
+      xp.set(x);
       xp[j] += steps[j];
       resid(xp, fp);
       for (let i = 0; i < m; i++) J[i * k + j] = (fp[i] - f[i]) / steps[j];
     }
-    const A = Array.from({ length: k }, () => new Array(k).fill(0));
-    const g = new Array(k).fill(0);
+    A.fill(0);
+    g.fill(0);
     for (let i = 0; i < m; i++) {
       const o = i * k;
       for (let a = 0; a < k; a++) {
         const ja = J[o + a];
         if (ja === 0) continue;
         g[a] += ja * f[i];
-        for (let b = a; b < k; b++) A[a][b] += ja * J[o + b];
+        for (let b = a; b < k; b++) A[a * k + b] += ja * J[o + b];
       }
     }
     let dmax = 0;
     for (let a = 0; a < k; a++) {
-      for (let b = 0; b < a; b++) A[a][b] = A[b][a];
-      dmax = Math.max(dmax, A[a][a]);
+      for (let b = 0; b < a; b++) A[a * k + b] = A[b * k + a];
+      dmax = Math.max(dmax, A[a * k + a]);
     }
     if (!(dmax > 0)) break;
 
     let accepted = false;
     while (lam < 1e10) {
-      const M = A.map((row, a) => row.map((v, b) => (a === b ? v + lam * Math.max(v, 1e-12 * dmax) : v)));
-      const dx = solveN(M, g.map(v => -v));
-      if (dx) {
-        const xn = x.map((v, j) => v + dx[j]);
+      // the damped system, its right-hand side in column k
+      for (let a = 0; a < k; a++) {
+        for (let b = 0; b < k; b++) M[a * (k + 1) + b] = A[a * k + b];
+        M[a * (k + 1) + a] += lam * Math.max(A[a * k + a], 1e-12 * dmax);
+        M[a * (k + 1) + k] = -g[a];
+      }
+      if (solveSmall(M, k, dx)) {
+        for (let j = 0; j < k; j++) xn[j] = x[j] + dx[j];
         resid(xn, fn);
         const cn = sumSq(fn);
         if (cn < cost) {
           const gain = cost - cn;
-          x = xn; [f, fn] = [fn, f]; cost = cn;
+          [x, xn] = [xn, x]; [f, fn] = [fn, f]; cost = cn;
           lam = Math.max(lam * 0.3, 1e-12);
           accepted = gain > 1e-14 * cost ? true : 'converged';
           break;
@@ -978,7 +954,30 @@ function levenbergMarquardt(x0, m, resid, steps, maxIter = 100) {
     }
     if (accepted !== true) break;
   }
-  return { x, cost };
+  return { x: Array.from(x), cost };
+}
+
+/** Gaussian elimination with partial pivoting, in place on M (k rows of k + 1: the system, its right-hand side last), into x; false when singular. */
+function solveSmall(M, k, x) {
+  const w = k + 1;
+  for (let c = 0; c < k; c++) {
+    let p = c;
+    for (let r = c + 1; r < k; r++) if (Math.abs(M[r * w + c]) > Math.abs(M[p * w + c])) p = r;
+    if (!(Math.abs(M[p * w + c]) > 1e-300)) return false;
+    if (p !== c) for (let j = 0; j < w; j++) { const t = M[c * w + j]; M[c * w + j] = M[p * w + j]; M[p * w + j] = t; }
+    for (let r = c + 1; r < k; r++) {
+      const f = M[r * w + c] / M[c * w + c];
+      if (f === 0) continue;
+      for (let j = c; j <= k; j++) M[r * w + j] -= f * M[c * w + j];
+    }
+  }
+  for (let i = k - 1; i >= 0; i--) {
+    let s = M[i * w + k];
+    for (let j = i + 1; j < k; j++) s -= M[i * w + j] * x[j];
+    x[i] = s / M[i * w + i];
+  }
+  for (let i = 0; i < k; i++) if (!Number.isFinite(x[i])) return false;
+  return true;
 }
 
 /** Tangent frame of a unit axis: the rotation parameters below perturb along these. */
@@ -1673,12 +1672,15 @@ function refineAxis(g, axis0, fitFn, maxIter = 80, pre = null) {
         axis[1] + step * (du * t1[1] + dv * t2[1]),
         axis[2] + step * (du * t1[2] + dv * t2[2]),
       ]);
-      // `pre`: the fit's axis cost alone (a cone's axisSpread); a candidate that cannot win is not fitted
+      // `pre`: the fit's axis cost alone (a cone's axisSpread); a candidate that cannot win is not fitted, and one
+      // that is gets it (fitCone's `spread`) rather than working it out again
+      let spread = null;
       if (pre) {
         const c = pre(g, cand);
         if (Number.isFinite(c) && !(c < cost(best))) continue;
+        if (Number.isFinite(c)) spread = c;
       }
-      const f = fitFn(g, cand);
+      const f = fitFn(g, cand, spread);
       if (f && isFinite(f.residual) && cost(f) < cost(best)) {
         best = f; axis = cand; improved = true;
       }

@@ -156,10 +156,8 @@ export function adoptSlivers(ctx, groups, owner) {
     const tris = groups[gi].tris;
     const n = tris.length;
     if (!n || n > SLIVER) continue;
-    const near = new Set();
-    for (const t of tris) for (const e of ctx.adj[t]) { const o = owner[e.neighbor]; if (o >= 0 && o !== gi) near.add(o); }
     let best = null;
-    for (const h of [...near].sort((a, b) => a - b)) {
+    for (const h of nextTo(ctx, owner, tris, gi)) {
       const hg = groups[h];
       if (!hg.fit || hg.tris.length <= n || !(hg.maxDeviation <= tol)) continue;
       const d = ctx.worstDistance(tris, hg.fit.surface, tol);
@@ -360,9 +358,16 @@ function splitExact(ctx, region, around, tol, cover, maxMisses) {
   return { pieces, left: region.filter((t) => free[t]) };
 }
 
+/** The groups owning a facet next to `tris`, but `gi`, ascending. */
+function nextTo(ctx, owner, tris, gi) {
+  const near = new Set();
+  for (const t of tris) for (const e of ctx.adj[t]) { const o = owner[e.neighbor]; if (o >= 0 && o !== gi) near.add(o); }
+  return [...near].sort((a, b) => a - b);
+}
+
 /** The connected parts of a set of facets, each sorted. */
-function connectedParts(ctx, tris) {
-  const set = new Set(tris), seen = new Set(), parts = [];
+function parts(ctx, tris) {
+  const set = new Set(tris), seen = new Set(), found = [];
   for (const s of tris) {
     if (seen.has(s)) continue;
     seen.add(s);
@@ -372,22 +377,15 @@ function connectedParts(ctx, tris) {
         if (set.has(e.neighbor) && !seen.has(e.neighbor)) { seen.add(e.neighbor); part.push(e.neighbor); }
       }
     }
-    parts.push(part.sort((a, b) => a - b));
+    found.push(part.sort((a, b) => a - b));
   }
-  return parts;
+  return found;
 }
 
 /** The groups with an exact analytic surface next to `tris` (of group `gi`), ascending. */
 function exactNear(ctx, groups, owner, tris, gi) {
   const tol = ctx.exact();
-  const near = new Set();
-  for (const t of tris) {
-    for (const e of ctx.adj[t]) {
-      const o = owner[e.neighbor];
-      if (o >= 0 && o !== gi && groups[o].fit && groups[o].maxDeviation <= tol) near.add(o);
-    }
-  }
-  return [...near].sort((a, b) => a - b);
+  return nextTo(ctx, owner, tris, gi).filter((h) => groups[h].fit && groups[h].maxDeviation <= tol);
 }
 
 /** The first of `near` whose surface holds `tris` exactly, or undefined. */
@@ -423,7 +421,7 @@ export function splitPatches(ctx, groups, owner) {
     const { pieces, left } = found;
     const give = new Map();
     let ok = true;
-    for (const part of connectedParts(ctx, left)) {
+    for (const part of parts(ctx, left)) {
       const on = holder(ctx, groups, exactNear(ctx, groups, owner, part, gi), part);
       if (on !== undefined) { for (const t of part) give.set(t, on); continue; }
       // a piece's surface, refitted with it, holding both
@@ -482,23 +480,13 @@ export function regrowFreeform(ctx, groups, owner) {
   const tol = ctx.exact();
   const noFit = groups.map((g) => !g.fit);
   const freeTri = (t) => owner[t] >= 0 && noFit[owner[t]];
-  const seen = new Uint8Array(ctx.count);
-  const regions = [];
-  for (let t = 0; t < ctx.count; t++) {
-    if (seen[t] || !freeTri(t)) continue;
-    const r = [t];
-    seen[t] = 1;
-    for (let i = 0; i < r.length; i++) {
-      for (const e of ctx.adj[r[i]]) if (!seen[e.neighbor] && freeTri(e.neighbor)) { seen[e.neighbor] = 1; r.push(e.neighbor); }
-    }
-    regions.push(r);
-  }
+  const free = [];
+  for (let t = 0; t < ctx.count; t++) if (freeTri(t)) free.push(t);
+  const regions = parts(ctx, free);
   const found = regions.map((region) => {
     // the exact surfaces of the groups round it
-    const near = new Set();
-    for (const t of region) for (const e of ctx.adj[t]) { const o = owner[e.neighbor]; if (o >= 0 && !noFit[o]) near.add(o); }
-    const around = [...near].sort((a, b) => a - b)
-      .filter((h) => groups[h].maxDeviation <= tol && groups[h].fit).map((h) => groups[h].fit.surface);
+    const around = nextTo(ctx, owner, region, -1)
+      .filter((h) => !noFit[h] && groups[h].maxDeviation <= tol && groups[h].fit).map((h) => groups[h].fit.surface);
     return splitExact(ctx, region, around, tol, REGROWN, MISSES);
   });
   const regrown = found.filter(Boolean).length;
