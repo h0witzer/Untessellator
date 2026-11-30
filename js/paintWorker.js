@@ -27,7 +27,7 @@ import { ortModels } from './ortModels.js';
 import { preparePaintPositions, paintWith } from './paintCore.js';
 import { annotateEdges, edgeWall } from './edgeWall.js';
 import { coherentScores } from './autoPaint.js';
-import { typeFinalGroup } from './paintCore.js';
+import { typeFinalGroup, simplestExactType } from './paintCore.js';
 import { fitRegionAs } from './gaussMap.js';
 import { freeformMerge } from './freeformMerge.js';
 import { groupTypeFeatures, decideGroupType, GROUP_TYPES, N_GROUP_FEATURES } from './groupType.js';
@@ -122,6 +122,9 @@ const ops = {
         if (typed.changed) type = typed.type;
         typedBy = typed.changed ? 'exact rule' : 'fill';
       }
+      // whichever typer decided, the simplest type that holds the group exactly
+      const simpler = type && type !== 'skip' ? simplestExactType(tris, facets, type, adjacency) : null;
+      if (simpler) { type = simpler; typedBy = 'simplest exact'; }
       let fit = null;
       if (type && type !== 'skip' && tris.size) {
         const r = fitRegionAs(type, tris, facets);

@@ -32,7 +32,7 @@ import { join, basename } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-import { preparePaintPositions, paintWith, typeFinalGroup } from '../js/paintCore.js';
+import { preparePaintPositions, paintWith, typeFinalGroup, simplestExactType } from '../js/paintCore.js';
 import { coherentScores, seedOrder, autoPaint } from '../js/autoPaint.js';
 import { annotateEdges, edgeWall } from '../js/edgeWall.js';
 import { fitRegionAs } from '../js/gaussMap.js';
@@ -163,8 +163,9 @@ for (const file of FILES) {
   for (const [id, tris] of byGroup) {
     if (freeform.has(id)) { typeCount.freeform = (typeCount.freeform ?? 0) + 1; continue; }
     const typed = typeFinalGroup(tris, facets, types.get(id));
-    if (typed.changed) retyped++;
-    const type = typed.type;
+    const simpler = typed.type ? simplestExactType(tris, facets, typed.type, adjacency) : null;
+    if (typed.changed || simpler) retyped++;
+    const type = simpler ?? typed.type;
     typeCount[type ?? 'none'] = (typeCount[type ?? 'none'] ?? 0) + 1;
     if (!type) continue;
     const fit = fitRegionAs(type, tris, facets);
