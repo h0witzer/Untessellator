@@ -147,7 +147,9 @@ const SIMPLEST_FIRST = Object.keys(ORDER_RANK).sort((a, b) => ORDER_RANK[a] - OR
  * SIMPLEST EXACT TYPE. A finished curved group takes the simplest type whose fit holds it exactly: every vertex
  * within `bar` x the part diagonal, and every facet facing along the surface (within growth's angle tolerance,
  * widened on low-poly meshes as lowPolyDefaults does). Only simpler types than the group's own are tried, so a group
- * never gains parameters; a group no simpler type holds keeps its type.
+ * never gains parameters; a group no simpler type holds keeps its type. As in typeFinalGroup, an exact fit counts
+ * only on `support` x the type's degrees of freedom distinct vertices: on fewer, a cylinder holds a 5-facet sliver
+ * of anything (00003043_030: seven such slivers retyped cone -> cylinder took the export from analytic to hybrid).
  *
  * Why: on the Onshape gallery set most "face types differ" misses were pure groups typed one step too complex: whole
  * cylinders painted as cones (00000378_011: 40 of them), a cylinder as a cone beside its siblings, a stray torus.
@@ -157,18 +159,27 @@ const SIMPLEST_FIRST = Object.keys(ORDER_RANK).sort((a, b) => ORDER_RANK[a] - OR
  *
  * @returns {string|null} the simpler type, or null to keep `type`
  */
-export function simplestExactType(tris, facets, type, adjacency, { bar = SIMPLEST_EXACT_BAR } = {}) {
+export function simplestExactType(tris, facets, type, adjacency, { bar = SIMPLEST_EXACT_BAR, support = 3 } = {}) {
   const own = ORDER_RANK[type];
   const set = tris instanceof Set ? tris : new Set(tris);
   if (!(own > 0) || set.size < 3) return null;
   const tol = bar * partDiagonal(facets);
   const cosTol = Math.cos((lowPolyDefaults(adjacency).angleTol ?? 15) * DEG);
+  const vertices = distinctVertices(set, facets);
   for (const k of SIMPLEST_FIRST) {
     if (ORDER_RANK[k] >= own) break;
+    if (vertices < support * DOF[k]) continue;
     const fit = fitRegionAs(k, set, facets);
     if (fit.params && holdsExactly(set, facets, k, fit.params, tol, cosTol)) return k;
   }
   return null;
+}
+
+/** How many distinct vertices `tris` has (by exact position, as vertexDeviation counts them). */
+function distinctVertices(tris, facets) {
+  const P = facets.positions, seen = new Set();
+  for (const t of tris) for (let k = 0; k < 3; k++) { const o = t * 9 + k * 3; seen.add(P[o] + '_' + P[o + 1] + '_' + P[o + 2]); }
+  return seen.size;
 }
 
 /** Every vertex of `tris` within `tol` of the surface, and every facet's normal within acos(cosTol) of it. */
