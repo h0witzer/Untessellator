@@ -143,6 +143,7 @@ export function buildRepaired(oc, mesh, surfaces, { fitCandidates = null, maxBui
       const work = mesh.withLabels(labels);
       const r = buildTopo(oc, work, prepare ? prepare(labels, surfs) : surfs);
       const checked = score(oc, r.shape, work);
+      if (checked.round_trip) bump(log, 'round_trip_faces', checked.round_trip);   // faces a STEP round trip lost (build.js score)
       const probs = patchProblems(oc, r.shape, r.faceOf, labels, r.ratios, checked.analyzers, { offFaces: checked.offFaces });
       const { g, sc } = grade(oc, r.shape, work, probs, checked);
       return { g, shape: r.shape, info: r.info, probs, labels, surfs, sc };
@@ -325,7 +326,7 @@ export function facetFallback(oc, mesh, shape, state, info = {}, deadline = Infi
     bump(info, 'fallback_faceted_tried');
     try {
       const { shape: sh } = buildPolyhedral(oc, mesh);
-      const { g, sc } = grade(oc, sh, mesh, {});
+      const { g, sc } = grade(oc, sh, mesh, {}, score(oc, sh, mesh, { roundTrip: false }));   // planar triangles: nothing a STEP round trip can lose
       if (better(g, best.g)) best = { g, shape: sh, sc, tier: 'faceted', n: mesh.T.length, area: 1 };
     } catch (err) {
       bump(info, err?.code === 'too_many_facets' ? 'faceted_too_many_triangles' : 'fallback_exception');
@@ -550,6 +551,7 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
     onProgress?.({ builds: ++builds, ok: false });
     const r = buildTopo(oc, work, sf, { facetLabels, variantOf: variantOf.size ? variantOf : null, topo: topoFor(work, facetLabels, demote), ssiCache });
     const checked = score(oc, r.shape, work);
+    if (checked.round_trip) bump(info, 'round_trip_faces', checked.round_trip);   // faces a STEP round trip lost (build.js score)
     const probs = patchProblems(oc, r.shape, r.faceOf, lab, r.ratios, checked.analyzers, { offFaces: checked.offFaces });
     // B-spline faces off the mesh along their edges (SPLINE.EDGE_TOL) are failing faces, as any face off OFF_MESH is
     const live = SPLINE.EDGE_TOL > 0 ? [...splined.keys()].filter((g) => !demote.has(g)) : [];

@@ -14,7 +14,7 @@
 
 import { KnitMesh } from './mesh.js';
 import { buildRepaired, facetFallback, progressiveRecovery, LOOP, now } from './repair.js';
-import { buildPolyhedral, grade, tidy, better, BUILD, FACETED_MAX_TRIANGLES, tooManyFacets } from './build.js';
+import { buildPolyhedral, grade, score, tidy, better, BUILD, FACETED_MAX_TRIANGLES, tooManyFacets } from './build.js';
 import { readBrep, kernelError } from './occt.js';
 import { buildFacets } from '../meshCore.js';
 import { attachCurvature } from '../curvature.js';
@@ -172,7 +172,7 @@ function knitOne(oc, { positions, labels, surfaces, oriented = false }, { fallba
   if (mode === 'faceted') {
     // The mesh as a solid and nothing else: the studio's answer when the analytic build ran out of time.
     const { shape: sh } = buildPolyhedral(oc, mesh);
-    const { g, sc } = grade(oc, sh, mesh, {});
+    const { g, sc } = grade(oc, sh, mesh, {}, score(oc, sh, mesh, { roundTrip: false }));   // planar triangles: nothing a STEP round trip can lose
     out = { shape: sh, sc, tier: g[0] ? 'faceted' : 'none', bestTier: 'faceted', facetTris: mesh.T.length, facetArea: 1 };
     return finish(out);
   }
@@ -291,7 +291,7 @@ function knitOne(oc, { positions, labels, surfaces, oriented = false }, { fallba
   } else if (fallback) {
     // The analytic build threw: the mesh itself is the only tier left.
     const { shape: sh } = buildPolyhedral(oc, mesh);
-    const { g, sc } = grade(oc, sh, mesh, {});
+    const { g, sc } = grade(oc, sh, mesh, {}, score(oc, sh, mesh, { roundTrip: false }));   // planar triangles: nothing a STEP round trip can lose
     out = { shape: sh, sc, tier: g[0] ? 'faceted' : 'none', bestTier: 'faceted', facetTris: mesh.T.length, facetArea: 1 };
   } else {
     out = { shape: null, sc: {}, tier: 'none', facetTris: 0, facetArea: 0 };

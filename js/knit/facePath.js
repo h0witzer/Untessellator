@@ -116,7 +116,7 @@ function attempt(oc, { positions, labels, surfaces, bodies = null, names = null,
     }
   }
   const mesh = new KnitMesh(positions, labels, { oriented });
-  const sc = score(oc, shape, mesh), vm = mesh.volume();
+  const sc = score(oc, shape, mesh, { roundTrip: false }), vm = mesh.volume();   // the shape is already its STEP read back
   // the volume against the mesh's plus the bulge (score's vol_err is against the mesh's alone)
   const volErr = sc.volume != null && vm ? Math.abs(Math.abs(sc.volume) - (Math.abs(vm) + info.bulge_volume)) / Math.abs(vm) : null;
   info.check_ms = Math.round(performance.now() - t0) - info.face_ms;

@@ -17,7 +17,7 @@ import { distNormal, projectOnto, seamAway, unfoldChain, interpolateChain, unit,
   tangentLocus, ontoLocus, cornerOnLocus, exactCurve, evalBSpline } from './geometry.js';
 import { meshTopology, BODY_STRIDE } from './mesh.js';
 import { ssiNow } from './ssi.js';
-import { kernelError } from './occt.js';
+import { kernelError, writeStep, readStep } from './occt.js';
 
 const bump = (info, k, n = 1) => { info[k] = (info[k] ?? 0) + n; };
 // BUILD.PROF = {}: ms per build stage, summed over every build (profiling only)
@@ -112,7 +112,7 @@ const EXACT_EDGE_TOL = 1e-8;
 const CONTACT_TOL = 1e-7;
 /** Switches for experiments (test/knit.mjs): exact line / circle edges, contact loci, ssi's edges, exact pinches,
  * pcurves for spline edges, facets through the repair. */
-export const BUILD = { EXACT_EDGES: true, CONTACT: true, SSI: true, PINCH: true, PCURVES: true, FIX_FACETS: false, FACET_ARCS: true };
+export const BUILD = { EXACT_EDGES: true, CONTACT: true, SSI: true, PINCH: true, PCURVES: true, FIX_FACETS: false, FACET_ARCS: true, ROUND_TRIP: true };
 
 /**
  * Where a facet meets a curved face: the curve its plane cuts that surface in, between the two corners (on both),
@@ -1264,7 +1264,7 @@ function voidsOf(oc, builder, shells, oriented) {
   return units.filter((_, i) => !isVoid.has(i));
 }
 
-export function score(oc, shape, mesh) {
+export function score(oc, shape, mesh, { roundTrip = true } = {}) {
   const E = enumOf(oc);
   const out = {};
   const m = new oc.TopTools_IndexedDataMapOfShapeListOfShape_1();
@@ -1368,11 +1368,61 @@ export function score(oc, shape, mesh) {
       out.off_mesh = out.offFaces.length;
       tick('off_mesh', to);
     }
+    // read back (BUILD.ROUND_TRIP): a CAD program gets the STEP, not this shape, and STEP holds no tolerances, so the
+    // reader works out its own. An edge that stands off a face by about the tolerance it has here can leave that face
+    // invalid there (00006619_001: a cone face valid here, invalid read back by OCCT 7.6 and 7.9 alike; 3 of the
+    // head-to-head's 146 parts on 6816d84). Only a solid that would pass is read back; the faces that do not come back
+    // valid go with the off-mesh ones, so recovery mends those places as it mends a face the kernel rejects.
+    if (roundTrip && BUILD.ROUND_TRIP && out.closed && out.valid && !out.off_mesh) {
+      const tr = performance.now();
+      const lost = roundTripFaces(oc, comp, shape);
+      if (lost.length) { out.offFaces = [...(out.offFaces ?? []), ...lost]; out.off_mesh = out.offFaces.length; out.round_trip = lost.length; }
+      tick('round_trip', tr);
+    }
     const mv = mesh.volume();
     out.vol_err = mv ? Math.abs(total - mv) / Math.abs(mv) : null;
     out.solid = comp;
   } catch (err) {
     out.error = kernelError(oc, err).slice(0, 120);
+  }
+  return out;
+}
+
+/**
+ * The faces of `shape` that do not come back valid when `solid` (score's solid of it) is written as STEP and read
+ * again. The reader gives the written faces in their order (the face path relies on the same); when its healing
+ * changed the count, each invalid face is placed by its centre. A written face is `shape`'s own when it is the same
+ * face, else the nearest by centre. [] when the file cannot be written or read: that is not this check's to judge.
+ */
+export function roundTripFaces(oc, solid, shape) {
+  const F = oc.TopAbs_ShapeEnum.TopAbs_FACE;
+  let back = null;
+  try { back = readStep(oc, writeStep(oc, solid)); } catch { return []; }
+  if (!back) return [];
+  const ana = new oc.BRepCheck_Analyzer(back, true, false);
+  if (ana.IsValid_2()) return [];
+  const read = subShapes(oc, back, F), written = subShapes(oc, solid, F), own = subShapes(oc, shape, F);
+  const bad = read.filter((f) => !ana.IsValid_1(f));
+  const centreOf = (f) => {
+    const g = new oc.GProp_GProps_1();
+    oc.BRepGProp.SurfaceProperties_1(f, g, false, false);
+    const p = g.CentreOfMass();
+    return [p.X(), p.Y(), p.Z()];
+  };
+  const nearest = (f, among) => {
+    const c = centreOf(f);
+    let best = null, bd = Infinity;
+    for (const o of among) {
+      const q = centreOf(o), d = Math.hypot(q[0] - c[0], q[1] - c[1], q[2] - c[2]);
+      if (d < bd) { bd = d; best = o; }
+    }
+    return best;
+  };
+  const out = [];
+  for (const f of bad) {
+    const w = read.length === written.length ? written[read.indexOf(f)] : nearest(f, written);
+    const mine = w && (own.find((o) => o.IsSame(w)) ?? nearest(w, own));
+    if (mine && !out.some((o) => o.IsSame(mine))) out.push(mine);
   }
   return out;
 }
