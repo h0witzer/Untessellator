@@ -1,93 +1,167 @@
 /**
- * studioExport.mjs — the studio's auto-paint and STEP export on mesh files, headless: the same models,
- * settings and code (js/autoPaint.js, js/paintCore.js, typeFinalGroup, js/knit), with
- * onnxruntime-node in place of the browser runtime. What it writes is what the studio's Export STEP
- * would download after one Auto-paint with the default settings.
+ * studioExport.mjs — Untessellator's Auto-paint and Export STEP on mesh files, headless, as the page runs them: the
+ * page's two workers unchanged (js/paintWorker.js for fills, edge scores, seed scores, the freeform merge and the
+ * group typer; js/knit/worker.js for the export: the face path, the knitter, the never-facets rung and Repair), each
+ * in a Node worker thread (test/workers/nodeWorker.mjs, onnxruntime-node in place of onnxruntime-web), and the page's
+ * own steps between them copied from js/studio/studio.js with its default settings:
  *
- * Usage:  node test/studioExport.mjs <out dir> <file.stl> [<file.stl> ...] [--dump] [--no-axes] [--repair]
+ *   open         js/meshRepair.js on the mesh as it opens (the Fill menu's repair, on by default), then the mesh
+ *                model (js/studio/meshModel.js): bodies, and every body turned to face out, in place
+ *   auto-paint   studio.js runAutoPaint: seeds by coherence (a cap seeds nothing), v7 fills with the learned edge
+ *                wall and the refiner, freeform pieces joined, caps into the group around them, each new group
+ *                typed (the group typer where it is sure, typeFinalGroup elsewhere) and fitted
+ *   export       studio.js knitPayload and exportStep: every body built on its own, the worker's deadline
+ *                (EXPORT_DEADLINE_S) and the hard stop (EXPORT_HARD_STOP_S) after which the mesh goes out as a
+ *                faceted solid (bodies already built kept), the knitter's result when the stop comes during the
+ *                never-facets rung. The export check (exportDoubts) is passed over, as "Export anyway" does
  *
- * --bodies: the studio's bodies (js/bodies.js findBodies on the welded mesh): each body's triangles turned to face out
- * (a void's in), each body built on its own, as the studio's export does with several; --dump also writes <name>.bodies
- * (Int32, a body per triangle).
+ * Usage:  node test/studioExport.mjs <out dir> <file.stl> [<file.stl> ...] [--repair] [--dump] [--no-mesh-repair]
+ *                                    [--deadline 150] [--hard-stop 240]
  *
- * --repair: the studio's flow when that export is not every face analytic: press Repair (knit/index.js
- * repairGroups with the worker's defaults, every move it keeps applied) and Export STEP again. The STEP is the
- * second export unless it is worse than the first (compareExports), when the studio undoes Repair's changes and
- * the first is kept; the row has both (`first`, `after`), which was kept (`kept`) and the kept moves (`repair`).
+ * --repair: the one-shot flow when that export is not every face analytic: Repair (the worker's repair, every move
+ * it keeps applied) and Export STEP again. The STEP is the second export unless it is worse than the first
+ * (compareExports), when the studio undoes Repair's changes and the first is kept; the row has both (`first`,
+ * `after`), which was kept (`kept`) and the kept moves (`repair`).
  *
- * Per file: <name>.step and <name>.json (the knitter's report, groups by type, timings). The mesh is
- * centred as js/stlLoader.js does and moved back for the export, as the studio does. --synthetic: where
- * <file>.src exists next to the STL (js/meshRepair.js's src, as test/meshDamage.mjs writes it), triangles with
- * src -1 (hole caps) join the group most of the input triangles around them are in and are left out of typing
- * and fitting, so a flat cap on a curved face does not make its group inexact; they go to the knitter in that
- * group, with the vertices only caps use
- * moved onto that group's fitted surface (a cap's centre would otherwise sit inside a curved face). --dump also writes
- * the painted part as test/knit.mjs input: <name>.pos (float32 soup), <name>.fid (group per triangle) and
- * <name>.fits.json, so the export can be rerun without painting again (positions in float32, so a rerun
- * can differ slightly from the run that wrote them).
+ * Per file: <name>.step and <name>.json (the export's report, groups by type, timings). --dump also writes the
+ * export's input as test/knit.mjs and test/exportPath.mjs read it: <name>.pos (float32 soup, file coordinates),
+ * <name>.fid (group per triangle), <name>.fits.json and <name>.bodies (Int32, a body per triangle).
+ *
+ * The model files and settings below are studio.js's (MODELS[0], EDGE_MODEL_V2, REFINER, GROUP_TYPER,
+ * EDGE_WALL_TYPES, settings): change them there and here together.
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
-import { preparePaintPositions, paintWith, typeFinalGroup } from '../js/paintCore.js';
-import { coherentScores, seedOrder, autoPaint } from '../js/autoPaint.js';
-import { annotateEdges, edgeWall } from '../js/edgeWall.js';
+import { preparePaintPositions } from '../js/paintCore.js';
+import { seedOrder, autoPaint } from '../js/autoPaint.js';
 import { fitRegionAs } from '../js/gaussMap.js';
-import { freeformMerge } from '../js/freeformMerge.js';
-import { loadOcct, knitSolid, repairGroups, writeStep, compareExports } from '../js/knit/index.js';
-import { distNormal } from '../js/knit/geometry.js';
-import { findBodies } from '../js/bodies.js';
+import { repairMesh } from '../js/meshRepair.js';
+import { buildMeshModel } from '../js/studio/meshModel.js';
+import { capOwners, fitTriangles, projectCapVertices } from '../js/studio/caps.js';
+import { compareExports } from '../js/knit/index.js';
 
-const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const ort = createRequire(import.meta.url)('onnxruntime-node');
 const args = process.argv.slice(2);
 const flag = (name, dflt) => { const i = args.indexOf(name); if (i < 0) return dflt; const v = args[i + 1]; args.splice(i, 2); return v; };
-const DEADLINE = Number(flag('--deadline', '150'));   // the studio's EXPORT_DEADLINE_S
-const DUMP = args.includes('--dump');
-const NO_AXES = args.includes('--no-axes');
-const SYNTHETIC = args.includes('--synthetic');
-const REPAIR = args.includes('--repair');
-const BODIES = args.includes('--bodies');
-if (BODIES) args.splice(args.indexOf('--bodies'), 1);
-if (REPAIR) args.splice(args.indexOf('--repair'), 1);
-if (SYNTHETIC) args.splice(args.indexOf('--synthetic'), 1);
-if (NO_AXES) args.splice(args.indexOf('--no-axes'), 1);
-if (DUMP) args.splice(args.indexOf('--dump'), 1);
+const bool = (name) => { const i = args.indexOf(name); if (i < 0) return false; args.splice(i, 1); return true; };
+const DEADLINE = Number(flag('--deadline', '150'));    // studio.js EXPORT_DEADLINE_S
+const HARD_STOP = Number(flag('--hard-stop', '240'));  // studio.js EXPORT_HARD_STOP_S
+const DUMP = bool('--dump');
+const REPAIR = bool('--repair');
+const MESH_REPAIR = !bool('--no-mesh-repair');
+const unknown = args.filter((a) => a.startsWith('--'));
+if (unknown.length) { console.error(`unknown option ${unknown.join(' ')} (bodies are always on, as in the studio)`); process.exit(2); }
 const [OUT, ...FILES] = args;
-if (!OUT || !FILES.length) { console.error('usage: node test/studioExport.mjs <out dir> <file.stl> ...'); process.exit(2); }
+if (!OUT || !FILES.length) { console.error('usage: node test/studioExport.mjs <out dir> <file.stl> ... [--repair] [--dump]'); process.exit(2); }
 mkdirSync(OUT, { recursive: true });
 
-// The studio's defaults (js/studio/studio.js settings): v7 model, method 'model', edge wall on curved
-// fills at fpr 2%, refined fills (boundary model v2 + refiner), no tangent wall.
-const MODEL = join(ROOT, 'models/seedfill-v7gnn.onnx');
-const EDGE_MODEL = join(ROOT, 'models/edge-boundary-v2');
-const REFINER = join(ROOT, 'models/fill-refiner.onnx');
+// studio.js: MODELS[0] (features v6), settings.refine (EDGE_MODEL_V2 and REFINER), settings.groupTyper, settings.edgeWall
+const model = (f) => new URL(`../models/${f}`, import.meta.url).href;
+const SEED_MODEL = model('seedfill-v7gnn.onnx'), EXTENDED = true;
+const EDGE_MODEL = model('edge-boundary-v2.onnx'), REFINER = model('fill-refiner.onnx'), GROUP_TYPER = model('group-typer.onnx');
 const EDGE_WALL_TYPES = ['cylinder', 'cone', 'sphere', 'torus'];
+const NODE_WORKER = new URL('./workers/nodeWorker.mjs', import.meta.url);
 
-const graphFeeds = (session, graph, n) => (session.inputNames.includes('nbr') && graph
-  ? { nbr: new ort.Tensor('int64', graph.nbr, [1, n, 3]), eattr: new ort.Tensor('float32', graph.eattr, [1, n, 3]) }
-  : {});
-async function seedRunner(path) {
-  const session = await ort.InferenceSession.create(path, { intraOpNumThreads: 2, interOpNumThreads: 1 });
-  return async (features, n, graph) => {
-    const out = await session.run({
-      features: new ort.Tensor('float32', features, [1, n, features.length / n]),
-      mask: new ort.Tensor('float32', new Float32Array(n).fill(1), [1, n]),
-      ...graphFeeds(session, graph, n),
-    });
-    return { sameLogit: out.same_logit.data, typeLogit: out.type_logit ? Array.from(out.type_logit.data) : null,
-             surface: out.surface ? out.surface.data : null };
+/** A studio worker in a thread, resolved once it is ready (a kernel worker: once its kernel has loaded). */
+function startWorker(module, kernel = false) {
+  const worker = new Worker(NODE_WORKER, { workerData: { module: new URL(module, import.meta.url).href, kernel } });
+  return new Promise((resolve, reject) => {
+    const ready = ({ type }) => { if (type === 'warm') { worker.off('message', ready); worker.off('error', reject); resolve(worker); } };
+    worker.on('message', ready);
+    worker.once('error', reject);
+  });
+}
+
+/** js/studio/paintClient.js's calls, on one mesh held by one paint worker. */
+async function paintClient(positions) {
+  const worker = await startWorker('../js/paintWorker.js');
+  let nextId = 1;
+  const pending = new Map();
+  worker.on('message', (data) => {
+    const call = pending.get(data.id);
+    if (!call || data.progress !== undefined) return;
+    pending.delete(data.id);
+    if (data.error !== undefined) call.reject(new Error(data.error)); else call.resolve(data.result);
+  });
+  worker.on('error', (error) => { for (const call of pending.values()) call.reject(error); pending.clear(); });
+  const key = 1;
+  const post = (message) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ ...message, id, key });
+  });
+  await post({ op: 'load', positions: Float32Array.from(positions) });
+  return {
+    scoreEdges: (url, wallTypes) => post({ op: 'scoreEdges', url, wallTypes }),
+    coherence: () => post({ op: 'coherence' }),
+    fill: (seed, opts) => post({ op: 'fill', seed, opts }),
+    freeformMerge: (owner, only) => post({ op: 'freeformMerge', owner: Int32Array.from(owner), only: [...only] }),
+    typeGroups: (groups, typerUrl) => post({ op: 'typeGroups', groups, typerUrl }),
+    close: () => worker.terminate(),
   };
 }
-const runner = await seedRunner(MODEL);
-const refiner = await seedRunner(REFINER);
-const edgeMeta = JSON.parse(readFileSync(`${EDGE_MODEL}.json`, 'utf8'));
-const edgeSession = await ort.InferenceSession.create(`${EDGE_MODEL}.onnx`, { intraOpNumThreads: 2, interOpNumThreads: 1 });
-const edgeRunner = async (features, n) => (await edgeSession.run({ features: new ort.Tensor('float32', features, [n, features.length / n]) })).logit.data;
-const extended = JSON.parse(readFileSync(MODEL.replace(/\.onnx$/, '.json'), 'utf8')).features === 'v6';
+
+/**
+ * studio.js knitInWorker: one build in a fresh export worker (its kernel loaded first, as the studio's warm one),
+ * rejected with TimeoutError after `limitS` (with the knitter's interim result when the stop came during the
+ * never-facets rung); onBody keeps each body the worker finished.
+ */
+async function knitInWorker(payload, limitS = Infinity, onBody = null, onMove = null) {
+  const worker = await startWorker('../js/knit/worker.js', true);
+  return new Promise((resolve, reject) => {
+    let timer = null, interim = null, builds = 0;
+    const finish = () => { clearTimeout(timer); worker.terminate(); };
+    if (Number.isFinite(limitS)) {
+      timer = setTimeout(() => {
+        finish();
+        const error = new Error(`the solid build took longer than ${limitS} s`);
+        error.name = 'TimeoutError';
+        error.interim = interim;
+        reject(error);
+      }, limitS * 1000);
+    }
+    worker.on('message', (data) => {
+      if (data.type === 'status' || data.type === 'warm') return;
+      if (data.type === 'body') onBody?.(data);
+      else if (data.type === 'interim') interim = data;
+      else if (data.type === 'move') onMove?.(data.move);
+      else if (data.type === 'progress') builds = Math.max(builds, data.builds ?? 0);
+      else {
+        finish();
+        if (data.type === 'done') resolve({ ...data, builds });
+        else reject(new Error(data.message));
+      }
+    });
+    worker.on('error', (error) => { finish(); reject(error); });
+    worker.postMessage(payload);
+  });
+}
+
+const TOO_MANY_FACETS = /too many triangles for a faceted export/;
+
+/** studio.js exportStep after its check: the export, and the mesh as facets when it stops or fails. */
+async function exportStep(payload) {
+  const t = performance.now();
+  const finished = new Map();
+  let result;
+  try {
+    result = await knitInWorker({ ...payload, options: { deadline: DEADLINE } }, HARD_STOP, (b) => finished.set(b.id, { brep: b.brep, report: b.report }));
+  } catch (error) {
+    if (error.name === 'TimeoutError' && error.interim) {
+      result = { step: error.interim.step, report: error.interim.report, interim: true };
+    } else {
+      if (TOO_MANY_FACETS.test(error.message)) return { step: null, report: { tier: 'none', failed: error.message }, secs: (performance.now() - t) / 1000 };
+      const timedOut = error.name === 'TimeoutError';
+      const keep = [...finished];
+      result = await knitInWorker({ ...payload, options: { mode: 'faceted', ...(keep.length ? { keep } : {}) } });
+      if (keep.length) result.report.keptBodies = keep.length;
+      if (timedOut) result.report.timedOut = true; else result.report.failed = error.message;
+    }
+  }
+  return { ...result, secs: (performance.now() - t) / 1000 };
+}
 
 /** Triangle soup (float32, as three.js holds it) from a binary or ASCII STL. */
 function readStl(path) {
@@ -102,143 +176,125 @@ function readStl(path) {
   return Float32Array.from(vs.flat());
 }
 
-const oc = await loadOcct();
+/** studio.js repairChanges, as counts: whether the repair changed the mesh. */
+const repairChanged = (r) => !!(r.dup_same || r.dup_walls || r.collapsed + r.needles || r.zipped || r.holes_capped || r.welded || r.flipped);
+
+/** studio.js shifted: a fit's anchor points moved by `d` (fits are anchored by points, never directions). */
+function shifted(p, d) {
+  const out = { ...p };
+  for (const k of ['origin', 'axisPoint', 'apex', 'center']) if (p[k]) out[k] = [p[k][0] + d[0], p[k][1] + d[1], p[k][2] + d[2]];
+  return out;
+}
+
 for (const file of FILES) {
   const name = basename(file).replace(/\.[^.]+$/, '');
   const t0 = performance.now();
+  // open: centred on the bounding box, in float32, as js/stlLoader.js setupGeometry does; then the repair and the model
   const raw = readStl(file);
-  // centred on the bounding box, in float32, as js/stlLoader.js setupGeometry does
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < raw.length; i += 3) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], raw[i + k]); hi[k] = Math.max(hi[k], raw[i + k]); }
   const offset = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
-  const centred = Float32Array.from(raw, (v, i) => v - offset[i % 3]);
-  const mesh = preparePaintPositions(Float64Array.from(centred));
-  const { facets, adjacency } = mesh;
-  await annotateEdges(facets, adjacency, edgeRunner, edgeMeta.columns);
-  const wall = edgeWall(1 / (1 + Math.exp(-edgeMeta.thresholds['fpr0.02'].logit)), EDGE_WALL_TYPES);
-  const order = seedOrder(await coherentScores(facets, adjacency), facets);
-  const owner = new Int32Array(facets.count).fill(-1);
-  const types = new Map();
-  let next = 0;
+  let positions = Float32Array.from(raw, (v, i) => v - offset[i % 3]);
+  let synthetic = null, meshRepair = null;
+  if (MESH_REPAIR) {
+    const r = repairMesh(positions);
+    meshRepair = r.report;
+    if (repairChanged(meshRepair)) {
+      positions = Float32Array.from(r.positions);
+      if (meshRepair.cap_triangles) synthetic = Uint8Array.from(r.src, (s) => (s < 0 ? 1 : 0));
+    }
+  }
+  const meshModel = buildMeshModel(positions);   // turns triangles round in place: every body faces out
+  const count = meshModel.count;
+  const names = meshModel.bodies.length === 1 ? [name] : meshModel.bodies.map((_, i) => `Body ${i + 1}`);
+
+  // auto-paint (studio.js runAutoPaint), the fills and typing in the paint worker
+  const painter = await paintClient(positions);
+  const scored = painter.scoreEdges(EDGE_MODEL, EDGE_WALL_TYPES).catch((e) => { console.warn('no learned face boundaries:', e.message); return null; });
+  const paintMesh = preparePaintPositions(positions);
+  const order = seedOrder(await painter.coherence(), paintMesh.facets).filter((t) => !synthetic?.[t]);   // a cap seeds nothing
+  const refineUrl = (await scored) ? REFINER : null;
+  const owner = new Int32Array(count).fill(-1);
+  const fitterOf = new Map();
+  const created = [];
+  let nextGroup = 1;                                      // js/studio/groups.js GroupStore ids
   const result = await autoPaint({
-    facets, order, owner, minKeep: 1, adjacency, absorbUpTo: 8,
-    fill: (seed, taken) => paintWith(runner, seed, mesh, {
-      method: 'model', type: 'auto', taken, extended, reportFit: false, grow: { wall }, refine: { runner: refiner },
-    }),
-    onSegment: (claim, out) => { const id = next++; for (const t of claim) owner[t] = id; types.set(id, out.fitter ?? null); return id; },
+    facets: paintMesh.facets, order, owner, minKeep: 1, adjacency: paintMesh.adjacency, absorbUpTo: 8,
+    fill: (seed, taken) => painter.fill(seed, { method: 'model', type: 'auto', modelUrl: SEED_MODEL, taken, extended: EXTENDED,
+      reportFit: false, wall: true, grow: {}, refineUrl }),
+    onSegment: (claim, out) => { const id = nextGroup++; fitterOf.set(id, out.fitter ?? null); for (const t of claim) owner[t] = id; created.push(id); return id; },
     onAbsorb: (island, id) => { for (const t of island) owner[t] = id; },
-    onDiscard: (claim) => { for (const t of claim) owner[t] = -1; },
+    onDiscard: (claim, id) => { for (const t of claim) owner[t] = -1; created.splice(created.indexOf(id), 1); },
+    shouldStop: () => false,
   });
+  const merged = await painter.freeformMerge(owner, created);
+  owner.set(merged.owner);
+  const freeform = new Set(merged.freeform);
+  for (const [t, id] of capOwners(owner, synthetic, meshModel.neighbours)) owner[t] = id;
+  const byGroup = new Map(created.map((id) => [id, new Set()]));
+  for (let t = 0; t < count; t++) if (!synthetic?.[t]) byGroup.get(owner[t])?.add(t);
+  for (const [id, tris] of byGroup) if (!tris.size) byGroup.delete(id);
+  const typed = await painter.typeGroups([...byGroup].map(([id, tris]) => ({ id, tris: Int32Array.from(tris), type: fitterOf.get(id) ?? null,
+    freeform: freeform.has(id) })), GROUP_TYPER);
+  painter.close();
+  const groups = new Map(typed.map((r) => [r.id, { type: r.type, typedBy: r.typedBy, fit: r.type && r.type !== 'skip' && r.fit?.params ? r.fit : null }]));
   const paintSecs = (performance.now() - t0) / 1000;
-  // the studio's end of auto-paint: freeform pieces joined, each finished group's type, then its fit
-  const segments = new Set(owner).size - (owner.includes(-1) ? 1 : 0);
-  // typing and fitting see the input's own triangles only (--synthetic)
-  const srcPath = file.replace(/\.[^.]+$/, '.src');
-  const srcBuf = SYNTHETIC && existsSync(srcPath) ? readFileSync(srcPath) : null;
-  const src = srcBuf ? new Int32Array(srcBuf.buffer.slice(srcBuf.byteOffset, srcBuf.byteOffset + srcBuf.length)) : null;
-  if (src) {
-    // a cap says nothing about the shape: each connected run of cap triangles joins the group most of the
-    // input triangles around it are in, whatever the painter made of it
-    const seen = new Uint8Array(owner.length);
-    for (let s0 = 0; s0 < owner.length; s0++) {
-      if (src[s0] >= 0 || seen[s0]) continue;
-      const comp = [s0], votes = new Map();
-      seen[s0] = 1;
-      for (let qi = 0; qi < comp.length; qi++) for (const { neighbor: u } of adjacency.get(comp[qi]) ?? []) {
-        if (src[u] >= 0) { if (owner[u] >= 0) votes.set(owner[u], (votes.get(owner[u]) ?? 0) + 1); continue; }
-        if (!seen[u]) { seen[u] = 1; comp.push(u); }
-      }
-      let best = -1, n = 0;
-      for (const [g, c] of votes) if (c > n) { n = c; best = g; }
-      if (best >= 0) for (const t of comp) owner[t] = best;
-    }
-  }
-  const fitOwner = src ? Int32Array.from(owner, (g, t) => (src[t] < 0 ? -1 : g)) : owner;
-  const { freeform, inexactShare } = freeformMerge(fitOwner, facets, adjacency);
-  const byGroup = new Map();
-  for (let t = 0; t < fitOwner.length; t++) if (fitOwner[t] >= 0) (byGroup.get(fitOwner[t]) ?? byGroup.set(fitOwner[t], new Set()).get(fitOwner[t])).add(t);
-  const surfaces = new Map();
+
+  // studio.js knitPayload: each group's fit (fitted again where auto-paint's failed), file coordinates, caps onto surfaces
+  const { facets } = paintMesh;
+  const surfaces = [];
   const typeCount = {};
-  let retyped = 0;
-  for (const [id, tris] of byGroup) {
-    if (freeform.has(id)) { typeCount.freeform = (typeCount.freeform ?? 0) + 1; continue; }
-    const typed = typeFinalGroup(tris, facets, types.get(id));
-    if (typed.changed) retyped++;
-    const type = typed.type;
-    typeCount[type ?? 'none'] = (typeCount[type ?? 'none'] ?? 0) + 1;
-    if (!type) continue;
-    const fit = fitRegionAs(type, tris, facets);
-    if (!fit.params) continue;
-    const p = { ...fit.params };
-    for (const k of ['origin', 'axisPoint', 'apex', 'center']) if (p[k]) p[k] = p[k].map((v, a) => v + offset[a]);
-    surfaces.set(id, [type, p]);
+  for (const [id, g] of groups) {
+    typeCount[g.type ?? 'freeform'] = (typeCount[g.type ?? 'freeform'] ?? 0) + 1;
+    if (!g.type || g.type === 'skip') continue;
+    const fit = g.fit?.params ? g.fit : fitRegionAs(g.type, fitTriangles(byGroup.get(id), synthetic), facets);
+    if (fit.params) surfaces.push([id, [g.type, shifted(fit.params, offset)]]);
   }
-  const positions = Float64Array.from(centred, (v, i) => v + offset[i % 3]);
-  if (src) {
-    // a vertex only caps use goes onto the fitted surface of the one group its triangles are in
-    const users = new Map();
-    for (let t = 0; t < owner.length; t++) for (let k = 0; k < 3; k++) {
-      const o = t * 9 + k * 3, key = `${positions[o]},${positions[o + 1]},${positions[o + 2]}`;
-      const u = users.get(key) ?? users.set(key, { synth: true, groups: new Set(), at: [] }).get(key);
-      if (src[t] >= 0) u.synth = false;
-      u.groups.add(owner[t]); u.at.push(o);
-    }
-    for (const u of users.values()) {
-      if (!u.synth || u.groups.size !== 1) continue;
-      const s = surfaces.get([...u.groups][0]);
-      if (!s || s[0] === 'bspline') continue;
-      const x = [positions[u.at[0]], positions[u.at[0] + 1], positions[u.at[0] + 2]];
-      const [d, n] = distNormal(s[0], s[1], x);
-      for (const o of u.at) for (let j = 0; j < 3; j++) positions[o + j] = x[j] - d * n[j];
-    }
-  }
-  // the studio's bodies: welded by exact position, each turned to face out; then built one by one
-  let bodies = null;
-  if (BODIES) {
-    const ids = new Map(), V = [], idx = new Int32Array(owner.length * 3);
-    for (let t = 0; t < owner.length; t++) for (let k = 0; k < 3; k++) {
-      const o = t * 9 + k * 3, key = `${positions[o]},${positions[o + 1]},${positions[o + 2]}`;
-      let id = ids.get(key);
-      if (id === undefined) { ids.set(key, id = V.length / 3); V.push(positions[o], positions[o + 1], positions[o + 2]); }
-      idx[t * 3 + k] = id;
-    }
-    const found = findBodies(idx, Float64Array.from(V));
-    for (let t = 0; t < owner.length; t++) {
-      if (!found.flip[t]) continue;
-      for (let j = 0; j < 3; j++) { const a = t * 9 + 3 + j, b = t * 9 + 6 + j; const x = positions[a]; positions[a] = positions[b]; positions[b] = x; }
-    }
-    bodies = found.bodyOf;
-  }
+  const filePositions = Float64Array.from(facets.positions, (v, i) => v + offset[i % 3]);
+  const labels = Int32Array.from(owner);
+  for (const [t, id] of capOwners(labels, synthetic, meshModel.neighbours)) labels[t] = id;
+  projectCapVertices(filePositions, labels, synthetic, new Map(surfaces));
+  const payload = { positions: filePositions, labels, surfaces, bodies: Int32Array.from(meshModel.bodyOf), names, oriented: true, part: name };
   if (DUMP) {
-    if (bodies) writeFileSync(join(OUT, `${name}.bodies`), Buffer.from(Int32Array.from(bodies).buffer));
-    writeFileSync(join(OUT, `${name}.pos`), Buffer.from(Float32Array.from(positions).buffer));
-    writeFileSync(join(OUT, `${name}.fid`), Buffer.from(owner.buffer));
-    writeFileSync(join(OUT, `${name}.fits.json`), JSON.stringify({ faces: [...surfaces].map(([id, [type, params]]) => ({ id, type, params })) }));
+    writeFileSync(join(OUT, `${name}.bodies`), Buffer.from(payload.bodies.buffer));
+    writeFileSync(join(OUT, `${name}.pos`), Buffer.from(Float32Array.from(filePositions).buffer));
+    writeFileSync(join(OUT, `${name}.fid`), Buffer.from(labels.buffer));
+    writeFileSync(join(OUT, `${name}.fits.json`), JSON.stringify({ faces: surfaces.map(([id, [type, params]]) => ({ id, type, params })) }));
   }
-  const t1 = performance.now();
-  let { solid, report } = knitSolid(oc, { positions, labels: owner, surfaces, ...(bodies ? { bodies, oriented: true } : {}) }, { deadline: DEADLINE, axes: !NO_AXES });
-  const knitSecs = (performance.now() - t1) / 1000;
-  let repaired = {};
-  let step = solid ? writeStep(oc, solid) : null;
-  if (REPAIR && report.tier !== 'analytic') {
-    const t2 = performance.now();
-    const r = repairGroups(oc, { positions, labels: owner, surfaces }, { axes: !NO_AXES });
-    const repairSecs = (performance.now() - t2) / 1000;
-    const before = { solid, report, step };
-    const first = { tier: report.tier, secs: report.secs, facetArea: report.facetArea, splineArea: report.splineArea ?? 0 };
-    ({ solid, report } = knitSolid(oc, { positions, labels: r.labels, surfaces: r.surfaces }, { deadline: DEADLINE, axes: !NO_AXES }));
-    const after = { tier: report.tier, secs: report.secs, facetArea: report.facetArea, splineArea: report.splineArea ?? 0 };
-    // the studio's Repair keeps its changes only when the export after it is not worse (compareExports): else they
-    // are undone and the export before it is the one to save
-    const keptFirst = compareExports(before.report, report) < 0;
-    if (keptFirst) ({ solid, report, step } = before);
-    else step = solid ? writeStep(oc, solid) : null;
-    repaired = { first, after, kept: keptFirst ? 'first' : 'repaired', repair: { ok: r.ok, secs: Math.round(repairSecs * 10) / 10, builds: r.info.repair_builds,
-      kept: r.moves.filter((m) => m.kept).map(({ move, group, groups, from, to }) => ({ move, group, groups, from, to })) } };
+
+  // Export STEP; then, one-shot, Repair and Export STEP again when that is not every face analytic
+  const first = await exportStep(payload);
+  let kept = first, repaired = {};
+  // (an export that failed outright, too big for facets, gets the studio's failure card: nothing to repair from)
+  if (REPAIR && first.step && first.report.tier !== 'analytic') {
+    const tr = performance.now();
+    const moves = [];
+    let repair = null;
+    try {
+      repair = (await knitInWorker({ ...payload, repair: true }, Infinity, null, (m) => moves.push(m))).repair;
+    } catch (error) {
+      repaired = { repair: { error: String(error?.message ?? error).slice(0, 200) } };
+    }
+    const repairSecs = (performance.now() - tr) / 1000;
+    if (repair) {
+      const after = await exportStep({ ...payload, labels: Int32Array.from(repair.labels), surfaces: repair.surfaces });
+      // studio.js exportStep: Repair's changes are undone when the export after it is worse than the one before
+      const keptFirst = !after.report.timedOut && !after.report.failed && compareExports(first.report, after.report) < 0;
+      kept = keptFirst ? first : after;
+      const brief = (x) => ({ tier: x.report.tier, secs: Math.round(x.secs * 10) / 10, facetArea: x.report.facetArea, splineArea: x.report.splineArea ?? 0,
+        path: x.report.info?.path ?? 'knit', ...(x.report.timedOut ? { timedOut: true } : {}), ...(x.interim ? { interim: true } : {}) });
+      repaired = { first: brief(first), after: brief(after), kept: keptFirst ? 'first' : 'repaired',
+        repair: { ok: repair.ok, secs: Math.round(repairSecs * 10) / 10, builds: repair.info?.repair_builds,
+          kept: moves.map(({ move, group, groups: gs, from, to }) => ({ move, group, groups: gs, from, to })) } };
+    }
   }
-  if (step) writeFileSync(join(OUT, `${name}.step`), step);
-  const row = { file, name, triangles: facets.count, segments, groups: byGroup.size, inexactShare: Math.round(inexactShare * 100) / 100, unpainted: result.free, retyped, typeCount,
-    paint_secs: Math.round(paintSecs * 10) / 10, knit_secs: Math.round(knitSecs * 10) / 10, ...report, ...repaired };
+  if (kept.step) writeFileSync(join(OUT, `${name}.step`), kept.step);
+  const row = { file, name, triangles: count, mesh_repair: meshRepair && repairChanged(meshRepair) ? meshRepair : null,
+    segments: result.segments, groups: byGroup.size, freeform: freeform.size, unpainted: owner.filter((g) => g < 0).length, typeCount,
+    typedBy: Object.fromEntries([...groups.values()].reduce((m, g) => m.set(g.typedBy, (m.get(g.typedBy) ?? 0) + 1), new Map())),
+    paint_secs: Math.round(paintSecs * 10) / 10, knit_secs: Math.round(first.secs * 10) / 10, path: kept.report.info?.path ?? 'knit',
+    ...(kept.interim ? { interim: true } : {}), ...kept.report, ...repaired,
+    secs: Math.round((performance.now() - t0) / 100) / 10 };
   writeFileSync(join(OUT, `${name}.json`), JSON.stringify(row, null, 1));
   console.log(JSON.stringify({ ...row, info: undefined }));
 }
