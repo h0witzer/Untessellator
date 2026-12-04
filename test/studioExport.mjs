@@ -1,8 +1,7 @@
 /**
- * studioExport.mjs — the studio's auto-paint and STEP export on mesh files, headless: the same models,
- * settings and code (js/autoPaint.js, js/paintCore.js, typeFinalGroup, js/knit), with
- * onnxruntime-node in place of the browser runtime. What it writes is what the studio's Export STEP
- * would download after one Auto-paint with the default settings.
+ * studioExport.mjs — the studio's auto-paint and STEP export on mesh files, headless: the same code
+ * (js/autoPaint.js, js/knit) and settings. What it writes is what the studio's Export STEP would download after one
+ * Auto-paint with the default settings.
  *
  * Usage:  node test/studioExport.mjs <out dir> <file.stl> [<file.stl> ...] [--dump] [--no-axes] [--repair]
  *
@@ -18,9 +17,9 @@
  * Per file: <name>.step and <name>.json (the knitter's report, groups by type, timings). The mesh is
  * centred as js/stlLoader.js does and moved back for the export, as the studio does. --synthetic: where
  * <file>.src exists next to the STL (js/meshRepair.js's src, as test/meshDamage.mjs writes it), triangles with
- * src -1 (hole caps) join the group most of the input triangles around them are in and are left out of typing
- * and fitting, so a flat cap on a curved face does not make its group inexact; they go to the knitter in that
- * group, with the vertices only caps use
+ * src -1 (hole caps) are never painted (as the studio's auto-paint skips them), then join the group most of the input
+ * triangles around them are in, so a flat cap on a curved face does not make its group inexact; they go to the
+ * knitter in that group, with the vertices only caps use
  * moved onto that group's fitted surface (a cap's centre would otherwise sit inside a curved face). --dump also writes
  * the painted part as test/knit.mjs input: <name>.pos (float32 soup), <name>.fid (group per triangle) and
  * <name>.fits.json, so the export can be rerun without painting again (positions in float32, so a rerun
@@ -29,20 +28,13 @@
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
 
-import { preparePaintPositions, paintWith, typeFinalGroup } from '../js/paintCore.js';
-import { coherentScores, seedOrder, autoPaint } from '../js/autoPaint.js';
-import { annotateEdges, edgeWall } from '../js/edgeWall.js';
-import { fitRegionAs } from '../js/gaussMap.js';
-import { freeformMerge } from '../js/freeformMerge.js';
+import { preparePaintPositions } from '../js/paintCore.js';
+import { autoPaint } from '../js/autoPaint.js';
 import { loadOcct, knitSolid, repairGroups, writeStep, compareExports } from '../js/knit/index.js';
 import { distNormal } from '../js/knit/geometry.js';
 import { findBodies } from '../js/bodies.js';
 
-const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const ort = createRequire(import.meta.url)('onnxruntime-node');
 const args = process.argv.slice(2);
 const flag = (name, dflt) => { const i = args.indexOf(name); if (i < 0) return dflt; const v = args[i + 1]; args.splice(i, 2); return v; };
 const DEADLINE = Number(flag('--deadline', '150'));   // the studio's EXPORT_DEADLINE_S
@@ -59,35 +51,6 @@ if (DUMP) args.splice(args.indexOf('--dump'), 1);
 const [OUT, ...FILES] = args;
 if (!OUT || !FILES.length) { console.error('usage: node test/studioExport.mjs <out dir> <file.stl> ...'); process.exit(2); }
 mkdirSync(OUT, { recursive: true });
-
-// The studio's defaults (js/studio/studio.js settings): v7 model, method 'model', edge wall on curved
-// fills at fpr 2%, refined fills (boundary model v2 + refiner), no tangent wall.
-const MODEL = join(ROOT, 'models/seedfill-v7gnn.onnx');
-const EDGE_MODEL = join(ROOT, 'models/edge-boundary-v2');
-const REFINER = join(ROOT, 'models/fill-refiner.onnx');
-const EDGE_WALL_TYPES = ['cylinder', 'cone', 'sphere', 'torus'];
-
-const graphFeeds = (session, graph, n) => (session.inputNames.includes('nbr') && graph
-  ? { nbr: new ort.Tensor('int64', graph.nbr, [1, n, 3]), eattr: new ort.Tensor('float32', graph.eattr, [1, n, 3]) }
-  : {});
-async function seedRunner(path) {
-  const session = await ort.InferenceSession.create(path, { intraOpNumThreads: 2, interOpNumThreads: 1 });
-  return async (features, n, graph) => {
-    const out = await session.run({
-      features: new ort.Tensor('float32', features, [1, n, features.length / n]),
-      mask: new ort.Tensor('float32', new Float32Array(n).fill(1), [1, n]),
-      ...graphFeeds(session, graph, n),
-    });
-    return { sameLogit: out.same_logit.data, typeLogit: out.type_logit ? Array.from(out.type_logit.data) : null,
-             surface: out.surface ? out.surface.data : null };
-  };
-}
-const runner = await seedRunner(MODEL);
-const refiner = await seedRunner(REFINER);
-const edgeMeta = JSON.parse(readFileSync(`${EDGE_MODEL}.json`, 'utf8'));
-const edgeSession = await ort.InferenceSession.create(`${EDGE_MODEL}.onnx`, { intraOpNumThreads: 2, interOpNumThreads: 1 });
-const edgeRunner = async (features, n) => (await edgeSession.run({ features: new ort.Tensor('float32', features, [n, features.length / n]) })).logit.data;
-const extended = JSON.parse(readFileSync(MODEL.replace(/\.onnx$/, '.json'), 'utf8')).features === 'v6';
 
 /** Triangle soup (float32, as three.js holds it) from a binary or ASCII STL. */
 function readStl(path) {
@@ -114,31 +77,16 @@ for (const file of FILES) {
   const centred = Float32Array.from(raw, (v, i) => v - offset[i % 3]);
   const mesh = preparePaintPositions(Float64Array.from(centred));
   const { facets, adjacency } = mesh;
-  await annotateEdges(facets, adjacency, edgeRunner, edgeMeta.columns);
-  const wall = edgeWall(1 / (1 + Math.exp(-edgeMeta.thresholds['fpr0.02'].logit)), EDGE_WALL_TYPES);
-  const order = seedOrder(await coherentScores(facets, adjacency), facets);
-  const owner = new Int32Array(facets.count).fill(-1);
-  const types = new Map();
-  let next = 0;
-  const result = await autoPaint({
-    facets, order, owner, minKeep: 1, adjacency, absorbUpTo: 8,
-    fill: (seed, taken) => paintWith(runner, seed, mesh, {
-      method: 'model', type: 'auto', taken, extended, reportFit: false, grow: { wall }, refine: { runner: refiner },
-    }),
-    onSegment: (claim, out) => { const id = next++; for (const t of claim) owner[t] = id; types.set(id, out.fitter ?? null); return id; },
-    onAbsorb: (island, id) => { for (const t of island) owner[t] = id; },
-    onDiscard: (claim) => { for (const t of claim) owner[t] = -1; },
-  });
-  const paintSecs = (performance.now() - t0) / 1000;
-  // the studio's end of auto-paint: freeform pieces joined, each finished group's type, then its fit
-  const segments = new Set(owner).size - (owner.includes(-1) ? 1 : 0);
-  // typing and fitting see the input's own triangles only (--synthetic)
+  // --synthetic: hole caps (src -1) are never painted
   const srcPath = file.replace(/\.[^.]+$/, '.src');
   const srcBuf = SYNTHETIC && existsSync(srcPath) ? readFileSync(srcPath) : null;
   const src = srcBuf ? new Int32Array(srcBuf.buffer.slice(srcBuf.byteOffset, srcBuf.byteOffset + srcBuf.length)) : null;
+  const result = await autoPaint(mesh, { skip: src ? Uint8Array.from(src, (v) => (v < 0 ? 1 : 0)) : null });
+  const owner = result.owner;
+  const paintSecs = (performance.now() - t0) / 1000;
   if (src) {
     // a cap says nothing about the shape: each connected run of cap triangles joins the group most of the
-    // input triangles around it are in, whatever the painter made of it
+    // input triangles around it are in
     const seen = new Uint8Array(owner.length);
     for (let s0 = 0; s0 < owner.length; s0++) {
       if (src[s0] >= 0 || seen[s0]) continue;
@@ -153,25 +101,15 @@ for (const file of FILES) {
       if (best >= 0) for (const t of comp) owner[t] = best;
     }
   }
-  const fitOwner = src ? Int32Array.from(owner, (g, t) => (src[t] < 0 ? -1 : g)) : owner;
-  const { freeform, inexactShare } = freeformMerge(fitOwner, facets, adjacency);
-  const byGroup = new Map();
-  for (let t = 0; t < fitOwner.length; t++) if (fitOwner[t] >= 0) (byGroup.get(fitOwner[t]) ?? byGroup.set(fitOwner[t], new Set()).get(fitOwner[t])).add(t);
+  // each group's type and fit, as auto-paint made them (on the input's own triangles)
   const surfaces = new Map();
   const typeCount = {};
-  let retyped = 0;
-  for (const [id, tris] of byGroup) {
-    if (freeform.has(id)) { typeCount.freeform = (typeCount.freeform ?? 0) + 1; continue; }
-    const typed = typeFinalGroup(tris, facets, types.get(id));
-    if (typed.changed) retyped++;
-    const type = typed.type;
-    typeCount[type ?? 'none'] = (typeCount[type ?? 'none'] ?? 0) + 1;
-    if (!type) continue;
-    const fit = fitRegionAs(type, tris, facets);
-    if (!fit.params) continue;
-    const p = { ...fit.params };
+  for (const g of result.groups) {
+    typeCount[g.kind ?? 'freeform'] = (typeCount[g.kind ?? 'freeform'] ?? 0) + 1;
+    if (!g.fit) continue;
+    const p = { ...g.fit.params };
     for (const k of ['origin', 'axisPoint', 'apex', 'center']) if (p[k]) p[k] = p[k].map((v, a) => v + offset[a]);
-    surfaces.set(id, [type, p]);
+    surfaces.set(g.id, [g.kind, p]);
   }
   const positions = Float64Array.from(centred, (v, i) => v + offset[i % 3]);
   if (src) {
@@ -237,7 +175,8 @@ for (const file of FILES) {
       kept: r.moves.filter((m) => m.kept).map(({ move, group, groups, from, to }) => ({ move, group, groups, from, to })) } };
   }
   if (step) writeFileSync(join(OUT, `${name}.step`), step);
-  const row = { file, name, triangles: facets.count, segments, groups: byGroup.size, inexactShare: Math.round(inexactShare * 100) / 100, unpainted: result.free, retyped, typeCount,
+  const row = { file, name, triangles: facets.count, groups: result.groups.length, supergroups: result.supergroups.length,
+    joined: result.joined, unpainted: result.unpainted, typeCount,
     paint_secs: Math.round(paintSecs * 10) / 10, knit_secs: Math.round(knitSecs * 10) / 10, ...report, ...repaired };
   writeFileSync(join(OUT, `${name}.json`), JSON.stringify(row, null, 1));
   console.log(JSON.stringify({ ...row, info: undefined }));

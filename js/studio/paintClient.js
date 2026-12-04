@@ -1,6 +1,6 @@
 /**
- * paintClient.js — the page's side of js/paintWorker.js: fills, edge scoring, auto-paint's seed scores and the group
- * typer run there, so the viewport keeps drawing and taking input while they do.
+ * paintClient.js — the page's side of js/paintWorker.js: fills, edge scoring and auto-paint run there, so the viewport
+ * keeps drawing and taking input while they do.
  *
  * The worker holds one mesh at a time. Each call names the studio mesh it is for (the object studio.js keeps in
  * `mesh`), and a mesh the worker does not hold is sent first: an undo that swaps an older mesh back costs one load,
@@ -81,17 +81,16 @@ export function createPaintClient() {
     fill: (target, seed, opts) => post({ op: 'fill', key: ensure(target), seed,
       opts: { ...opts, modelUrl: absolute(opts.modelUrl), refineUrl: absolute(opts.refineUrl) } }),
 
-    /** The group typer's {probs, threshold} for `n` rows of `features`. */
-    typer: (url, features, n) => post({ op: 'typer', url: absolute(url), features, n }),
-
-    /** freeformMerge.js over `owner` (copied, not changed) for groups `only`: {owner: Int32Array, freeform: ids}. */
-    freeformMerge: (target, owner, only) => post({ op: 'freeformMerge', key: ensure(target), owner: Int32Array.from(owner), only: [...only] }),
-
     /**
-     * Auto-paint's new groups typed and fitted: `groups` [{id, tris: Int32Array, type, freeform}], the group typer at
-     * `typerUrl` (null: none). Resolves to [{id, type, typedBy, typer, fit}]; onProgress({phase, done, of}).
+     * js/autoPaint.js over `target`'s facets that `owner` leaves unpainted and `skip` does not name, to `tol` (model
+     * units; null: auto-paint's own, 1e-5 of the diagonal). Resolves to the
+     * worker's {groups, supergroups, fills, secondOpinions, absorbed, joined, unpainted, stopped};
+     * onProgress({phase, done, of}).
      */
-    typeGroups: (target, groups, typerUrl, onProgress) => post({ op: 'typeGroups', key: ensure(target), groups,
-      typerUrl: absolute(typerUrl) }, [], onProgress),
+    autoPaint: (target, owner, skip, tol, onProgress) => post({ op: 'autoPaint', key: ensure(target),
+      owner: Int32Array.from(owner), skip: skip ? Uint8Array.from(skip) : null, tol }, [], onProgress),
+
+    /** Stops the running auto-paint: it keeps its fills so far and skips the passes after them. */
+    stopAutoPaint: () => (worker ? post({ op: 'stopAutoPaint' }) : Promise.resolve(false)),
   };
 }
