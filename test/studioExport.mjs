@@ -278,8 +278,9 @@ for (const file of FILES) {
     const repairSecs = (performance.now() - tr) / 1000;
     if (repair) {
       const after = await exportStep({ ...payload, labels: Int32Array.from(repair.labels), surfaces: repair.surfaces });
-      // studio.js exportStep: Repair's changes are undone when the export after it is worse than the one before
-      const keptFirst = !after.report.timedOut && !after.report.failed && compareExports(first.report, after.report) < 0;
+      // studio.js exportStep: Repair's changes are undone when the export after it is worse than the one before,
+      // a build that ran out of time or failed (out as facets, or nothing when too big for facets) included
+      const keptFirst = compareExports(first.report, after.report) < 0;
       kept = keptFirst ? first : after;
       const brief = (x) => ({ tier: x.report.tier, secs: Math.round(x.secs * 10) / 10, facetArea: x.report.facetArea, splineArea: x.report.splineArea ?? 0,
         path: x.report.info?.path ?? 'knit', ...(x.report.timedOut ? { timedOut: true } : {}), ...(x.interim ? { interim: true } : {}) });

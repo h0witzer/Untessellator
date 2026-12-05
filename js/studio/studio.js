@@ -1606,8 +1606,18 @@ async function exportStep({ checked = false } = {}) {
         // stopped during the face-path rung: the knitter had finished, so its result is the export (no preview)
         result = { step: error.interim.step, report: error.interim.report, preview: null };
       } else {
-        // too big for the facet floor too (knit/build.js FACETED_MAX_TRIANGLES): a faceted retry would fail the same way
-        if (TOO_MANY_FACETS.test(error.message)) throw error;
+        // too big for the facet floor too (knit/build.js FACETED_MAX_TRIANGLES): a faceted retry would fail the same way.
+        // After a Repair, with nothing edited since, its changes are undone and the export before it comes back.
+        if (TOO_MANY_FACETS.test(error.message)) {
+          const repaired = current.repairRun;
+          if (repaired?.base && repaired.edits === editsAtStart && undoRepair(current, repaired)) {
+            current.repairRun = null;
+            busy.end();
+            repairWorse(current, repaired.base, { tier: 'none', failed: error.message });
+            return;
+          }
+          throw error;
+        }
         // A single OCCT repair on badly fitting surfaces can run for most of an hour and cannot be
         // interrupted, so the worker is stopped and a fresh one exports the mesh itself. A build that throws
         // can leave the kernel's memory corrupt (its fallback then fails too: "table index is out of bounds"),
@@ -1628,10 +1638,12 @@ async function exportStep({ checked = false } = {}) {
     }
     const { step, report } = result;
     // after a Repair, with nothing edited since: its changes stay only if this export is not worse than the one before
-    // it (compareExports); else they are undone and the export before it is the one on show
+    // it (compareExports); else they are undone and the export before it is the one on show. A build that ran out of
+    // time or failed went out as facets and is compared as that: it used to keep Repair's changes and replace a better
+    // export (00007111_000: 16% facets before Repair, all facets after).
     const repaired = current.repairRun;
     current.repairRun = null;
-    if (repaired?.base && repaired.edits === editsAtStart && !report.timedOut && !report.failed
+    if (repaired?.base && repaired.edits === editsAtStart
       && compareExports(repaired.base.report, report) < 0 && undoRepair(current, repaired)) {
       busy.end();
       repairWorse(current, repaired.base, report);
@@ -2933,11 +2945,14 @@ function repairWorse(current, base, after) {
   current.showFlags = false;
   refreshPanel();
   const clean = report.tier === 'analytic';
-  say(`Repair undone: the export after it had ${exportWords(after)}, the one before it ${exportWords(report)}`, !clean);
+  // a build that ran out of time or failed: why, rather than what came out of it
+  const afterText = after.timedOut ? `the surfaces took over ${Math.round(EXPORT_HARD_STOP_S / 60)} minutes to join`
+    : after.failed ? 'the solid build failed' : `the export had ${exportWords(after)}`;
+  say(`Repair undone: after it, ${afterText}. Before it, the export had ${exportWords(report)}`, !clean);
   showResult({
     title: 'Repair undone: it made the export worse',
     bad: !clean,
-    lead: `After Repair, the export had ${exportWords(after)}. Before it, it had ${exportWords(report)}. Its changes are undone, and this is the export from before Repair.`,
+    lead: `After Repair, ${afterText}. Before it, the export had ${exportWords(report)}. Its changes are undone, and this is the export from before Repair.`,
     groups: [...flagRows(flags), ...splinedRows(current, report).filter(([id]) => !flags.has(id))],
     steps: [
       { label: clean ? 'Save STEP' : 'Save as it is', primary: true, detail: `Downloads ${file}.`, onSelect: () => saveStep(current, step, report, file) },
