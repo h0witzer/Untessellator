@@ -1376,8 +1376,8 @@ export function score(oc, shape, mesh, { roundTrip = true } = {}) {
     if (roundTrip && BUILD.ROUND_TRIP && out.closed && out.valid && !out.off_mesh) {
       const tr = performance.now();
       const lost = roundTripFaces(oc, comp, shape);
-      if (lost.length) { out.offFaces = [...(out.offFaces ?? []), ...lost]; out.off_mesh = out.offFaces.length; out.round_trip = lost.length; }
       tick('round_trip', tr);
+      if (lost.length) { out.offFaces = [...(out.offFaces ?? []), ...lost]; out.off_mesh = out.offFaces.length; out.round_trip = lost.length; }
     }
     const mv = mesh.volume();
     out.vol_err = mv ? Math.abs(total - mv) / Math.abs(mv) : null;
@@ -1393,9 +1393,17 @@ export function score(oc, shape, mesh, { roundTrip = true } = {}) {
  * again. The reader gives the written faces in their order (the face path relies on the same); when its healing
  * changed the count, each invalid face is placed by its centre. A written face is `shape`'s own when it is the same
  * face, else the nearest by centre. [] when the file cannot be written or read: that is not this check's to judge.
+ *
+ * Skipped when nothing can change (looserThanStep): STEP holds one uncertainty for the file, not a tolerance per
+ * edge, and the reader starts every edge from it. With no tolerance in the solid above it, every edge comes back at
+ * least as loose as it went. On 70 freeform and real-mesher parts (2026-12-04) that skipped 14 of 133 passing builds,
+ * about a tenth of the round-trip time, and the whole solid lost no face on any of them. Writing only the faces above
+ * it, even with two rings of neighbours as one shell, missed faces that fail only inside the whole solid
+ * (00166034_0_plasticity), so the whole solid is what is read back.
  */
 export function roundTripFaces(oc, solid, shape) {
   const F = oc.TopAbs_ShapeEnum.TopAbs_FACE;
+  if (!looserThanStep(oc, solid)) return [];
   let back = null;
   try { back = readStep(oc, writeStep(oc, solid)); } catch { return []; }
   if (!back) return [];
@@ -1425,6 +1433,19 @@ export function roundTripFaces(oc, solid, shape) {
     if (mine && !out.some((o) => o.IsSame(mine))) out.push(mine);
   }
   return out;
+}
+
+/**
+ * Whether any vertex, edge or face of `shape` has a tolerance above the uncertainty OCCT's STEP writer records for
+ * it (write.precision.mode 0, its default): the average tolerance of the vertices, edges and faces times 1.5, rounded
+ * down to a 1-2-5 step, 1e-7 at the least, as files hold it at seven test tolerances (2026-12-04).
+ */
+function looserThanStep(oc, shape) {
+  const st = new oc.ShapeAnalysis_ShapeTolerance(), all = oc.TopAbs_ShapeEnum.TopAbs_SHAPE;
+  try {
+    const recorded = oc.Interface_MSG.Intervalled(st.Tolerance(shape, 0, all) * 1.5, 3, false) || 1e-7;
+    return st.Tolerance(shape, 1, all) > recorded * (1 + 1e-9);
+  } finally { st.delete(); }
 }
 
 export const LOOP_AREA_RATIO = 1.25;   // a face this far from its patch's mesh area took the wrong region

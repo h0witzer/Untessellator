@@ -52,6 +52,7 @@ if (NO_SSI) BUILD.SSI = false;
 if (NO_PINCH) BUILD.PINCH = false;
 if (NO_PCURVES) BUILD.PCURVES = false;
 if (bool('--fix-facets')) BUILD.FIX_FACETS = true;
+if (bool('--no-round-trip')) BUILD.ROUND_TRIP = false;   // passing solids not checked through a STEP write and read, as before 2026-12-04
 if (bool('--no-facet-arcs')) BUILD.FACET_ARCS = false;   // facets meet curved faces in chords, as before 2026-11-15   // facets through ShapeFix with the rest, as before 2026-11-03
 // every build's shell as handed to the kernel, before ShapeFix: <stem>.<seq>.brep (the shell), .step (it as a
 // solid) and .json (mesh volume), for test/kernelBench.mjs
