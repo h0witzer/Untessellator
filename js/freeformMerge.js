@@ -40,7 +40,7 @@
 
 import { classifyRegion } from './gaussMap.js';
 import { vertexDeviation, EXACT_TYPE_BAR } from './paintCore.js';
-import { meshStepAngle, LOWPOLY_STEP } from './regionGrow.js';
+import { meshStepAngle, LOWPOLY_STEP, surfaceEval } from './regionGrow.js';
 
 const DOF = { plane: 3, cylinder: 5, cone: 6, sphere: 4, torus: 7 };
 
@@ -51,6 +51,13 @@ const DOF = { plane: 3, cylinder: 5, cone: 6, sphere: 4, torus: 7 };
  * vertices (at least 3 x DOF) to the bar: auto-paint's groups on analytic faces often carry a few triangles
  * of a neighbour, or are two faces in one. On the 14 Onshape parts the merge acted on, by area: groups on
  * analytic faces judged exact 23.6% whole -> 95.3% robust; pieces of freeform faces inexact 99.5 -> 99.2%.
+ * robust also takes a group as 'exact' when HALF its vertices lie within the bar of the fit (the least-median
+ * criterion: up to half the vertices may be off). Off-surface vertices are not only a neighbour's: SolidCraft puts
+ * vertices off the surface along face edges (true cones 17% exact by the whole-group bar, spheres 3%, tori 61%),
+ * native OCCT and Plasticity cylinders miss the bar by float error (native 42%, Plasticity 19%), and long thin
+ * triangles leave no core to peel. On TRUE faces of 60 meshes (lab doritos quant_diag), by area, analytic faces
+ * exact by the median: native 95-100%, SolidCraft 100%, Plasticity 96-100%; freeform faces 1.1 / 0.6 / 0 / 0%
+ * (native / SolidCraft / Plasticity / the user's twisty parts).
  */
 export function groupExactness(tris, facets, diag, { bar = EXACT_TYPE_BAR, support = 3, robust = false, adjacency = null } = {}) {
   const set = tris instanceof Set ? tris : new Set(tris);
@@ -63,6 +70,7 @@ export function groupExactness(tris, facets, diag, { bar = EXACT_TYPE_BAR, suppo
     st = n < support * DOF[cls.type] ? 'small' : d <= bar * diag ? 'exact' : 'inexact';
   }
   if (st !== 'inexact' || !robust || !adjacency) return st;
+  if (cls.type in DOF && medianDeviation(set, facets, cls.type, cls.params) <= bar * diag) return 'exact';
   if (planeInliers(set, facets, bar * diag, support * DOF.plane)) return 'exact';
   const peel = (s) => {
     const out = new Set();
@@ -72,6 +80,23 @@ export function groupExactness(tris, facets, diag, { bar = EXACT_TYPE_BAR, suppo
   const core = peel(peel(set));
   if (core.size >= 3 && core.size < set.size && groupExactness(core, facets, diag, { bar, support }) === 'exact') return 'exact';
   return 'inexact';
+}
+
+/** The median distance of the group's distinct vertices from the fitted surface. */
+function medianDeviation(set, facets, type, params) {
+  const ev = surfaceEval(type, params);
+  if (!ev) return Infinity;
+  const P = facets.positions;
+  const seen = new Set(), d = [];
+  for (const t of set) for (let k = 0; k < 3; k++) {
+    const o = t * 9 + k * 3, key = P[o] + '_' + P[o + 1] + '_' + P[o + 2];
+    if (seen.has(key)) continue;
+    seen.add(key);
+    d.push(Math.abs(ev.distance([P[o], P[o + 1], P[o + 2]])));
+  }
+  if (!d.length) return Infinity;
+  d.sort((a, b) => a - b);
+  return d[(d.length - 1) >> 1];
 }
 
 /** Whether a plane through one of the group's triangles (30 tried, spread) holds 30% of its vertices and at least minIn. */

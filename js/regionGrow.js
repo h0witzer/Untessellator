@@ -615,10 +615,19 @@ export function paintFrom(seedTri, type, facets, adjacency, opts = {}) {
   // crossing a crease, or a proposal spanning a bend would carry the fill over it.
   // Taken facets come out BEFORE the component is found: a component found through them and then
   // cut would leave pieces joined only across another group, and growth would paint both.
+  // The wall (the learned boundary) is NOT a cut here, only in growth. It has false walls inside faces
+  // that growth does not get around; growth starts from every proposal facet that fits, so a proposal
+  // spanning a false wall joins both sides, which a cut here would forbid. On the 150 meshes with the most
+  // cut cylinders (lab doritos, auto paint as studioExport runs it), true cylinders kept whole: SolidCraft
+  // 72.7 -> 73.6%, native OCCT 69.4 -> 78.1%, Plasticity 52.7 -> 60.2% (cylinders taken into another group
+  // up 1-3 points, mostly small ones into torus fills); other types within a point. Measured the same or
+  // worse: cutting only where the facet beyond is off a fit of the click's side or of the whole proposal;
+  // fitting the whole proposal but growing from the click's side only (planes found once +2-4 points,
+  // cylinders back where they were).
   let region;
   if (opts.seedRegion && opts.seedRegion.size) {
     const allowed = opts.taken ? new Set([...opts.seedRegion].filter((t) => !opts.taken[t])) : opts.seedRegion;
-    region = creaseComponent(seedTri, allowed, adjacency, creaseDeg, wall);
+    region = creaseComponent(seedTri, allowed, adjacency, creaseDeg);
   } else {
     region = neighbourhood(seedTri, adjacency, none, opts.seedSize ?? 12, creaseDeg, wall);
   }
