@@ -39,8 +39,8 @@
  */
 
 import { classifyRegion } from './gaussMap.js';
-import { vertexDeviation, EXACT_TYPE_BAR } from './paintCore.js';
-import { meshStepAngle, LOWPOLY_STEP, surfaceEval } from './regionGrow.js';
+import { vertexDeviation, medianDeviation, EXACT_TYPE_BAR } from './paintCore.js';
+import { meshStepAngle, LOWPOLY_STEP } from './regionGrow.js';
 
 const DOF = { plane: 3, cylinder: 5, cone: 6, sphere: 4, torus: 7 };
 
@@ -70,7 +70,7 @@ export function groupExactness(tris, facets, diag, { bar = EXACT_TYPE_BAR, suppo
     st = n < support * DOF[cls.type] ? 'small' : d <= bar * diag ? 'exact' : 'inexact';
   }
   if (st !== 'inexact' || !robust || !adjacency) return st;
-  if (cls.type in DOF && medianDeviation(set, facets, cls.type, cls.params) <= bar * diag) return 'exact';
+  if (cls.type in DOF && medianDeviation(set, facets, cls.type, cls.params).d <= bar * diag) return 'exact';
   if (planeInliers(set, facets, bar * diag, support * DOF.plane)) return 'exact';
   const peel = (s) => {
     const out = new Set();
@@ -80,23 +80,6 @@ export function groupExactness(tris, facets, diag, { bar = EXACT_TYPE_BAR, suppo
   const core = peel(peel(set));
   if (core.size >= 3 && core.size < set.size && groupExactness(core, facets, diag, { bar, support }) === 'exact') return 'exact';
   return 'inexact';
-}
-
-/** The median distance of the group's distinct vertices from the fitted surface. */
-function medianDeviation(set, facets, type, params) {
-  const ev = surfaceEval(type, params);
-  if (!ev) return Infinity;
-  const P = facets.positions;
-  const seen = new Set(), d = [];
-  for (const t of set) for (let k = 0; k < 3; k++) {
-    const o = t * 9 + k * 3, key = P[o] + '_' + P[o + 1] + '_' + P[o + 2];
-    if (seen.has(key)) continue;
-    seen.add(key);
-    d.push(Math.abs(ev.distance([P[o], P[o + 1], P[o + 2]])));
-  }
-  if (!d.length) return Infinity;
-  d.sort((a, b) => a - b);
-  return d[(d.length - 1) >> 1];
 }
 
 /** Whether a plane through one of the group's triangles (30 tried, spread) holds 30% of its vertices and at least minIn. */
