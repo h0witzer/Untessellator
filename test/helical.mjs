@@ -22,7 +22,7 @@ const owner = new Int32Array(fb.buffer.slice(fb.byteOffset, fb.byteOffset + fb.l
 const facets = buildFacets(positions);
 const adjacency = buildAdjacency(positions, facets);
 const t0 = performance.now();
-const r = helicalMerge(owner, facets, adjacency);
+const r = process.env.NOHELIX ? { owner: Int32Array.from(owner), helical: new Set(), fresh: [], faces: [] } : helicalMerge(owner, facets, adjacency);
 const secs = (performance.now() - t0) / 1000;
 const groupsBefore = new Set(owner).size, groupsAfter = new Set(r.owner).size;
 console.log(JSON.stringify({ secs: +secs.toFixed(1), faces: r.faces.length, groupsBefore, groupsAfter, fresh: r.fresh.length,
@@ -55,8 +55,10 @@ if (KNIT) {
   }
   const oc = await loadOcct();
   const t1 = performance.now();
-  const { solid, report } = knitSolid(oc, { positions, labels: r.owner, surfaces }, { freeform: true });
+  const { solid, report } = knitSolid(oc, { positions, labels: r.owner, surfaces }, { freeform: true, deadline: Number(process.env.DEADLINE ?? 150), onProgress: (p) => process.env.PROGRESS && console.error(JSON.stringify(p)) });
   const { faces, info, ...row } = report;
+  const probs = Object.fromEntries(Object.entries(faces?.problems ?? {}).map(([k, ids]) => [k, { n: ids.length, helical: ids.filter((g) => r.helical.has(g)).length }]));
+  console.log('problems', JSON.stringify(probs), 'helical_faces', info?.helical_faces, 'info', JSON.stringify(Object.fromEntries(Object.entries(info ?? {}).filter(([k]) => /tier|first|demot|progress|recover|retry|deadline/.test(k)))));
   console.log(JSON.stringify({ knit_secs: +((performance.now() - t1) / 1000).toFixed(1), ...row }));
   writeFileSync(KNIT, writeStep(oc, solid));
 }

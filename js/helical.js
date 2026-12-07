@@ -562,29 +562,34 @@ function basisRow(t, n, u) {
   return row;
 }
 
-/** Banded interpolation: coefficients c with sum_i N_i(g_k) c_i = f(g_k) at every Greville abscissa. */
+/**
+ * Interpolation at the Greville abscissae: coefficients c with sum_i N_i(g_k) c_i = f(g_k) for each f in fs. The
+ * collocation matrix is banded (a row's nonzeros within 3 of its diagonal) and totally positive, so Gaussian
+ * elimination without pivoting is stable (de Boor, A Practical Guide to Splines) and keeps the band.
+ */
 function interpolate(t, g, n, fs) {
+  const W = 3;                                       // half bandwidth
   const rows = g.map((u) => basisRow(t, n, u));
-  // a dense solve is fine at these sizes for one right-hand side each; solve all at once by elimination
-  const M = rows.map((r, k) => [...r, ...fs.map((f) => f(g[k]))]);
-  const w = n + fs.length;
+  const rhs = fs.map((f) => Float64Array.from(g, f));
   for (let c = 0; c < n; c++) {
-    let p = c;
-    for (let r = c + 1; r < Math.min(n, c + 4); r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
-    [M[c], M[p]] = [M[p], M[c]];
-    for (let r = c + 1; r < Math.min(n, c + 4); r++) {
-      const f = M[r][c] / M[c][c];
-      if (f) for (let k = c; k < Math.min(w, c + 8); k++) M[r][k] -= f * M[c][k];
-      if (f) for (let k = n; k < w; k++) M[r][k] -= f * M[c][k];
+    const piv = rows[c][c];
+    if (!(Math.abs(piv) > 1e-300)) throw new Error('singular collocation');
+    for (let r = c + 1; r <= Math.min(n - 1, c + W); r++) {
+      const f = rows[r][c] / piv;
+      if (!f) continue;
+      for (let k = c; k <= Math.min(n - 1, c + W); k++) rows[r][k] -= f * rows[c][k];
+      for (const b of rhs) b[r] -= f * b[c];
     }
   }
-  const out = fs.map(() => new Float64Array(n));
-  for (let r = n - 1; r >= 0; r--) for (let j = 0; j < fs.length; j++) {
-    let v = M[r][n + j];
-    for (let k = r + 1; k < Math.min(n, r + 8); k++) v -= M[r][k] * out[j][k];
-    out[j][r] = v / M[r][r];
-  }
-  return out;
+  return rhs.map((b) => {
+    const x = new Float64Array(n);
+    for (let r = n - 1; r >= 0; r--) {
+      let v = b[r];
+      for (let k = r + 1; k <= Math.min(n - 1, r + W); k++) v -= rows[r][k] * x[k];
+      x[r] = v / rows[r][r];
+    }
+    return x;
+  });
 }
 
 /**

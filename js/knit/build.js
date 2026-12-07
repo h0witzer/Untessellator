@@ -21,7 +21,12 @@ import { kernelError } from './occt.js';
 
 const bump = (info, k, n = 1) => { info[k] = (info[k] ?? 0) + n; };
 // BUILD.PROF = {}: ms per build stage, summed over every build (profiling only)
-const tick = (k, t) => { if (BUILD.PROF) BUILD.PROF[k] = (BUILD.PROF[k] ?? 0) + performance.now() - t; return performance.now(); };
+const TRACE = typeof process !== 'undefined' && !!process.env?.KNIT_TRACE;   // node only: each stage as it ends, to stderr
+const tick = (k, t) => {
+  if (BUILD.PROF) BUILD.PROF[k] = (BUILD.PROF[k] ?? 0) + performance.now() - t;
+  if (TRACE) console.error(`[knit] ${k} ${Math.round(performance.now() - t)} ms`);
+  return performance.now();
+};
 
 function pnt(oc, p) { return new oc.gp_Pnt_3(p[0], p[1], p[2]); }
 function dir(oc, v) { return new oc.gp_Dir_4(v[0], v[1], v[2]); }
@@ -676,6 +681,7 @@ export function buildTopo(oc, mesh, surfaces, { facetLabels = null, only = null,
   tp = tick('faces', tp);
   if (BUILD.PCURVES) addPcurves(oc, builder, edges, faceOf, facets, info, scaleLen);
   tp = tick('pcurves', tp);
+  if (TRACE) console.error('[knit] pcurve counts', JSON.stringify(Object.fromEntries(Object.entries(info).filter(([k]) => /pcurve|spline|edge/.test(k)))));
   BUILD.DUMP?.(oc, shell, mesh);   // the shell as handed to the kernel (test/knit.mjs --dump-kernel)
 
   // ONE repair pass over the analytic faces: ShapeFix_Shape records every replacement in one context and
