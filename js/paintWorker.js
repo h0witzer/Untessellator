@@ -15,7 +15,8 @@
  *   {op: 'fill', seed, opts}             paintTool.paintAt's options, with `wall: true` for the learned wall (when
  *                                        the edges are scored) in place of a wall function
  *   {op: 'typer', url, features, n}      the group typer's probabilities and threshold
- *   {op: 'freeformMerge', owner, only}   freeformMerge.js on a copy of the owners: {owner, freeform (group ids)}
+ *   {op: 'freeformMerge', owner, only}   freeformMerge.js, then helical.js's helicalMerge, on a copy of the owners:
+ *                                        {owner, freeform (group ids), fresh (new labels to create), threads}
  *   {op: 'typeGroups', groups: [{id, tris: Int32Array, type, freeform}], typerUrl}   auto-paint's last stage, each
  *                                        new group's export type and fit: [{id, type, typedBy, typer, fit}]
  * Replies: {id, result} or {id, error}; a long job also sends {id, progress} as it goes. A fill's result is paintWith's, its region an Int32Array and without
@@ -30,6 +31,7 @@ import { coherentScores } from './autoPaint.js';
 import { typeFinalGroup } from './paintCore.js';
 import { fitRegionAs } from './gaussMap.js';
 import { freeformMerge } from './freeformMerge.js';
+import { helicalMerge } from './helical.js';
 import { groupTypeFeatures, decideGroupType, GROUP_TYPES, N_GROUP_FEATURES } from './groupType.js';
 
 const models = ortModels(ort);
@@ -78,7 +80,10 @@ const ops = {
   freeformMerge({ owner, only }) {
     const { facets, adjacency } = current.mesh;
     const { freeform } = freeformMerge(owner, facets, adjacency, { only: new Set(only) });
-    return { owner, freeform: [...freeform] };
+    // thread flanks (helical.js): each flank one group, left untyped for the export's helicoid; `fresh` are labels
+    // past every group's id, for the page to create
+    const hel = helicalMerge(owner, facets, adjacency, { only: new Set(only) });
+    return { owner: hel.owner, freeform: [...freeform, ...hel.helical], fresh: hel.fresh, threads: hel.faces.length };
   },
 
   /**

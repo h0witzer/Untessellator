@@ -4,7 +4,9 @@
  * onnxruntime-node in place of the browser runtime. What it writes is what the studio's Export STEP
  * would download after one Auto-paint with the default settings.
  *
- * Usage:  node test/studioExport.mjs <out dir> <file.stl> [<file.stl> ...] [--dump] [--no-axes] [--repair]
+ * Usage:  node test/studioExport.mjs <out dir> <file.stl> [<file.stl> ...] [--dump] [--no-axes] [--repair] [--no-helix]
+ *
+ * --no-helix: no thread pass (js/helical.js helicalMerge after the freeform merge), as before it.
  *
  * --bodies: the studio's bodies (js/bodies.js findBodies on the welded mesh): each body's triangles turned to face out
  * (a void's in), each body built on its own, as the studio's export does with several; --dump also writes <name>.bodies
@@ -37,6 +39,7 @@ import { coherentScores, seedOrder, autoPaint } from '../js/autoPaint.js';
 import { annotateEdges, edgeWall } from '../js/edgeWall.js';
 import { fitRegionAs } from '../js/gaussMap.js';
 import { freeformMerge } from '../js/freeformMerge.js';
+import { helicalMerge } from '../js/helical.js';
 import { loadOcct, knitSolid, repairGroups, writeStep, compareExports } from '../js/knit/index.js';
 import { distNormal } from '../js/knit/geometry.js';
 import { findBodies } from '../js/bodies.js';
@@ -51,6 +54,8 @@ const NO_AXES = args.includes('--no-axes');
 const SYNTHETIC = args.includes('--synthetic');
 const REPAIR = args.includes('--repair');
 const BODIES = args.includes('--bodies');
+const NO_HELIX = args.includes('--no-helix');
+if (NO_HELIX) args.splice(args.indexOf('--no-helix'), 1);
 if (BODIES) args.splice(args.indexOf('--bodies'), 1);
 if (REPAIR) args.splice(args.indexOf('--repair'), 1);
 if (SYNTHETIC) args.splice(args.indexOf('--synthetic'), 1);
@@ -155,6 +160,13 @@ for (const file of FILES) {
   }
   const fitOwner = src ? Int32Array.from(owner, (g, t) => (src[t] < 0 ? -1 : g)) : owner;
   const { freeform, inexactShare } = freeformMerge(fitOwner, facets, adjacency);
+  // thread flanks (js/helical.js), as the studio's paint worker does after the merge: each flank one untyped group,
+  // which the export gives its thread's helicoid (knit/index.js addHelical)
+  const hel = NO_HELIX ? null : helicalMerge(fitOwner, facets, adjacency);
+  if (hel?.faces.length) {
+    for (let t = 0; t < fitOwner.length; t++) if (fitOwner[t] !== hel.owner[t]) { fitOwner[t] = hel.owner[t]; if (owner !== fitOwner && src[t] >= 0) owner[t] = hel.owner[t]; }
+    for (const g of hel.helical) freeform.add(g);
+  }
   const byGroup = new Map();
   for (let t = 0; t < fitOwner.length; t++) if (fitOwner[t] >= 0) (byGroup.get(fitOwner[t]) ?? byGroup.set(fitOwner[t], new Set()).get(fitOwner[t])).add(t);
   const surfaces = new Map();
@@ -237,7 +249,7 @@ for (const file of FILES) {
       kept: r.moves.filter((m) => m.kept).map(({ move, group, groups, from, to }) => ({ move, group, groups, from, to })) } };
   }
   if (step) writeFileSync(join(OUT, `${name}.step`), step);
-  const row = { file, name, triangles: facets.count, segments, groups: byGroup.size, inexactShare: Math.round(inexactShare * 100) / 100, unpainted: result.free, retyped, typeCount,
+  const row = { file, name, triangles: facets.count, segments, groups: byGroup.size, threadFaces: hel?.faces.length ?? 0, inexactShare: Math.round(inexactShare * 100) / 100, unpainted: result.free, retyped, typeCount,
     paint_secs: Math.round(paintSecs * 10) / 10, knit_secs: Math.round(knitSecs * 10) / 10, ...report, ...repaired };
   writeFileSync(join(OUT, `${name}.json`), JSON.stringify(row, null, 1));
   console.log(JSON.stringify({ ...row, info: undefined }));

@@ -20,6 +20,7 @@ import { buildFacets } from '../meshCore.js';
 import { attachCurvature } from '../curvature.js';
 import { fitRegionAs } from '../gaussMap.js';
 import { fitPieces } from '../freeformFit.js';
+import { helicalGroups } from '../helical.js';
 import { shareAxes } from './axes.js';
 import { TIERS } from './tiers.js';
 
@@ -85,6 +86,33 @@ export function splitAcrossPieces(mesh, surfaces, firstLabel = 0) {
 export const FREEFORM_MIN_FACETS = 4;
 
 /**
+ * Thread flanks (js/helical.js): every group with no surface and more than FREEFORM_MIN_FACETS triangles that lies on a
+ * thread's flank gets that thread's helicoid (a B-spline, exact across the flank, ~1e-7 of the radius along it), fitted
+ * with the thread's other flank groups to one axis and lead. The generic B-spline (addFreeform) splits a flank that
+ * goes round its axis, and its pieces seldom join. positions: triangle soup; labels: group per triangle. Adds to
+ * `surfaces`; returns counts.
+ */
+export function addHelical(positions, labels, surfaces) {
+  const out = { helical_faces: 0, helical_threads: 0 };
+  try {
+    const count = new Map();
+    for (const g of labels) if (g >= 0 && !surfaces.has(g)) count.set(g, (count.get(g) ?? 0) + 1);
+    const eligible = new Set([...count].filter(([, n]) => n > FREEFORM_MIN_FACETS).map(([g]) => g));
+    if (!eligible.size) return out;
+    const threads = new Set();
+    for (const [g, { params, info }] of helicalGroups(buildFacets(Float64Array.from(positions)), labels, eligible)) {
+      surfaces.set(g, ['bspline', params]);
+      out.helical_faces++;
+      threads.add(`${info.point.map((v) => v.toFixed(3))}|${info.lead.toFixed(4)}`);
+    }
+    out.helical_threads = threads.size;
+  } catch (error) {
+    out.helical_error = String(error?.message ?? error);
+  }
+  return out;
+}
+
+/**
  * A B-spline (js/freeformFit.js) for every group with no surface and more than FREEFORM_MIN_FACETS triangles.
  * Python measured this as solid_rebuild --freeform: freeform parts rebuilt 0 -> 102 of 150 with true groups.
  * A group no single map covers is split (fitPieces): its pieces after the first get NEW labels, written
@@ -101,6 +129,11 @@ export function addFreeform(mesh, surfaces, onProgress = null, { split = true, f
     (byLabel.get(g) ?? byLabel.set(g, []).get(g)).push(t);
   }
   const out = { freeform_groups: 0, freeform_fitted: 0, freeform_failed: 0, freeform_split_groups: 0, freeform_periodic: 0 };
+  // Thread flanks first (addHelical): a group on a thread's flank gets the thread's helicoid
+  const soup = new Float64Array(mesh.T.length * 9);
+  mesh.T.forEach((tri, t) => tri.forEach((v, k) => soup.set(mesh.V[v], t * 9 + k * 3)));
+  Object.assign(out, addHelical(soup, mesh.F, surfaces));
+  for (const g of [...byLabel.keys()]) if (surfaces.has(g)) byLabel.delete(g);
   for (const [g, tris] of byLabel) {
     if (tris.length <= FREEFORM_MIN_FACETS) continue;
     out.freeform_groups++;

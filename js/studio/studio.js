@@ -1157,6 +1157,15 @@ async function runAutoPaint() {
     const merged = await painter.freeformMerge(current, store.owner, created);
     if (mesh !== current) throw new Error('another mesh was opened');
     const joined = merged.owner, freeform = new Set(merged.freeform);
+    // thread flanks the merge made groups of their own (js/helical.js): new labels become new untyped groups
+    if (merged.fresh?.length) {
+      const made = new Map(merged.fresh.map((label) => [label, store.create(null).id]));
+      for (let t = 0; t < joined.length; t++) if (made.has(joined[t])) joined[t] = made.get(joined[t]);
+      for (const [label, id] of made) {
+        created.push(id);
+        if (freeform.delete(label)) freeform.add(id);
+      }
+    }
     for (let t = 0; t < joined.length; t++) if (joined[t] !== store.owner[t]) store.assign(t, joined[t]);
     // Caps the repair added join the group around them (caps.js), whatever the fills made of them.
     for (const [t, id] of capOwners(store.owner, caps, current.model.neighbours)) store.assign(t, id);
@@ -1201,7 +1210,8 @@ async function runAutoPaint() {
     current.autoPaint = { secs: (performance.now() - started) / 1000, groups: byGroup.size, freeform: freeform.size,
                           unpainted: free, stopped: !!result.stopped };
     const ff = freeform.size ? ` (${freeform.size} freeform, joined from ${result.segments})` : '';
-    say(`Auto-paint ${result.stopped ? 'stopped' : 'done'}: ${byGroup.size} new groups${ff}${left}`);
+    const th = merged.threads ? ` · ${merged.threads} thread flank faces found, exported as helicoids` : '';
+    say(`Auto-paint ${result.stopped ? 'stopped' : 'done'}: ${byGroup.size} new groups${ff}${th}${left}`);
   } catch (error) {
     console.error(error);
     if (editOpen) { store.commit('Auto-paint (interrupted)'); editOpen = false; }
