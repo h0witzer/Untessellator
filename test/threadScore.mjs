@@ -13,23 +13,27 @@
  *   per surface groups needed to cover 95% of each true surface's area (1 is one piece)
  *   spurious    groups that are the largest group of no true face (extra faces in the solid)
  *   export      tier, closed and valid, faces in the STEP, its volume against the true solid's
- *   deviation   distance from the true surface to the exported solid: the mesh's vertices (on the true
- *               surface) against the STEP read back, max and 95th percentile, thread faces and the rest
- *               apart; mm, and as a share of the part's diagonal
+ * No distance from the true surface to the STEP: projecting onto the untrimmed surfaces of the STEP's faces can
+ * only come out nearer (a cone extended past its face passes close to a helicoid), and the trimmed measure on an
+ * exported helicoid of a thousand spans needs more memory than OCCT's wasm heap gives on a 2 GB machine. The
+ * volume against the true solid's is the export's accuracy here.
  * Scores are reported for all faces and for thread faces (the sweep's: flanks and the groove's root).
  *
- * Usage:  node test/threadScore.mjs <truth dir> <run dir> [--json out.json] [--samples 400]
+ * Usage:  node test/threadScore.mjs <truth dir> <run dir> [--json out.json] [--only <part>-<mesher>]
+ *                                  [--append rows.jsonl]
+ * OCCT's heap only grows, and an analytic export's helicoids are large: on a 2 GB machine score one mesh per
+ * process (--only, --append).
  *   <truth dir>  test/makeThreads.mjs's output: <part>.truth.json, <part>-<mesher>.fid
  *   <run dir>    test/studioExport.mjs <run dir> <truth dir>/<part>-<mesher>.stl ... --dump
  */
 
-import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadOcct } from '../js/knit/index.js';
 
 const args = process.argv.slice(2);
 const flag = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args.splice(i, 2)[1] : d; };
-const JSON_OUT = flag('--json', null), SAMPLES = Number(flag('--samples', 400));
+const JSON_OUT = flag('--json', null), ONLY = flag('--only', null), APPEND = flag('--append', null);
 const [TRUTH, RUN] = args;
 if (!TRUTH || !RUN) { console.error('usage: node test/threadScore.mjs <truth dir> <run dir> [--json out.json]'); process.exit(2); }
 
@@ -52,17 +56,6 @@ function volume(shape) {
   return p.Mass();
 }
 
-/** Distance from each point to `shape`'s faces. */
-function distances(shape, points) {
-  const out = [];
-  for (const [x, y, z] of points) {
-    const v = new oc.BRepBuilderAPI_MakeVertex(new oc.gp_Pnt_3(x, y, z)).Vertex();
-    const d = new oc.BRepExtrema_DistShapeShape_2(v, shape, oc.Extrema_ExtFlag.Extrema_ExtFlag_MIN, oc.Extrema_ExtAlgo.Extrema_ExtAlgo_Grad, new oc.Message_ProgressRange_1());
-    out.push(d.IsDone() ? d.Value() : Infinity);
-  }
-  return out;
-}
-
 const area = (P, t) => {
   const o = t * 9, e = [0, 1, 2].map((a) => P[o + 3 + a] - P[o + a]), f = [0, 1, 2].map((a) => P[o + 6 + a] - P[o + a]);
   return Math.hypot(e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]) / 2;
@@ -77,6 +70,7 @@ for (const file of readdirSync(TRUTH).filter((f) => f.endsWith('.truth.json')).s
   const diag = Math.hypot(...(truth.part.body ?? [truth.part.major * 3.2, truth.part.major * 3.2, truth.part.length + 4]));
   for (const mesher of readdirSync(TRUTH).filter((f) => f.startsWith(`${part}-`) && f.endsWith('.fid')).map((f) => f.slice(part.length + 1, -4)).sort()) {
     const name = `${part}-${mesher}`;
+    if (ONLY && name !== ONLY) continue;
     if (!existsSync(join(RUN, `${name}.json`))) { console.log(`${name}: no run`); continue; }
     const report = JSON.parse(readFileSync(join(RUN, `${name}.json`), 'utf8'));
     const tf = int32(join(TRUTH, `${name}.fid`)), P = float32(join(RUN, `${name}.pos`)), g = int32(join(RUN, `${name}.fid`));
@@ -114,7 +108,7 @@ for (const file of readdirSync(TRUTH).filter((f) => f.endsWith('.truth.json')).s
     const Ls = new Set([...largest.values()].map(([gr]) => gr));
     const spurious = [...groupArea.keys()].filter((gr) => !Ls.has(gr)).length;
     // the export against the true solid
-    let dev = null, vol = null, stepFaces = null;
+    let vol = null, stepFaces = null;
     if (existsSync(join(RUN, `${name}.step`))) {
       const shape = readStep(join(RUN, `${name}.step`));
       vol = volume(shape);
@@ -122,15 +116,6 @@ for (const file of readdirSync(TRUTH).filter((f) => f.endsWith('.truth.json')).s
       const ex = new oc.TopExp_Explorer_2(shape, oc.TopAbs_ShapeEnum.TopAbs_FACE, oc.TopAbs_ShapeEnum.TopAbs_SHAPE);
       for (; ex.More(); ex.Next()) n++;
       stepFaces = n;
-      // the mesh's vertices, each on its true face's surface: an even sample of thread faces' and of the rest
-      const pick = (thread) => {
-        const vs = [];
-        for (let t = 0; t < tf.length; t++) if (faces[tf[t]].thread === thread) for (let k = 0; k < 3; k++) vs.push([P[t * 9 + k * 3], P[t * 9 + k * 3 + 1], P[t * 9 + k * 3 + 2]]);
-        const step = Math.max(1, Math.floor(vs.length / SAMPLES));
-        return vs.filter((_, i) => i % step === 0);
-      };
-      const dt = distances(shape, pick(true)), dr = distances(shape, pick(false));
-      dev = { thread: { max: Math.max(...dt), p95: pct(dt, 0.95) }, rest: { max: Math.max(...dr), p95: pct(dr, 0.95) } };
     }
     const row = {
       part, mesher, triangles: tf.length, trueFaces: faces.length, trueSurfaces: surfArea.size, groups: groupArea.size,
@@ -138,14 +123,12 @@ for (const file of readdirSync(TRUTH).filter((f) => f.endsWith('.truth.json')).s
       groupsPerSurface: +(per.reduce((a, b) => a + b, 0) / per.length).toFixed(2), worstSurface: Math.max(...per), spurious,
       tier: report.tier, closed: report.closed, valid: report.valid, stepFaces,
       volErr: vol === null ? null : +(Math.abs(vol - truth.volume) / truth.volume).toExponential(2),
-      threadDevMax: dev ? +(dev.thread.max / diag).toExponential(2) : null, threadDevP95: dev ? +(dev.thread.p95 / diag).toExponential(2) : null,
-      restDevMax: dev ? +(dev.rest.max / diag).toExponential(2) : null,
-      threadDevMaxMm: dev ? +dev.thread.max.toExponential(2) : null,
     };
     rows.push(row);
+    if (APPEND) appendFileSync(APPEND, `${JSON.stringify(row)}\n`);
     console.log(`${name}: once ${row.once}/${row.faces} (thread ${row.threadOnce}/${row.threadFaces}), ${row.groups} groups for ${row.trueSurfaces} surfaces `
       + `(${row.groupsPerSurface} per surface, worst ${row.worstSurface}), ${spurious} spurious · ${row.tier} ${row.valid ? 'valid' : 'INVALID'}, `
-      + `${stepFaces} STEP faces, volume ${row.volErr} off · thread deviation max ${row.threadDevMax} (${row.threadDevMaxMm} mm), p95 ${row.threadDevP95}; rest max ${row.restDevMax} of the diagonal`);
+      + `${stepFaces} STEP faces, volume ${row.volErr} off the true solid's`);
   }
 }
 if (JSON_OUT) writeFileSync(JSON_OUT, JSON.stringify(rows, null, 1));

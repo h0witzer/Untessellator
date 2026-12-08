@@ -930,7 +930,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
   const out = Int32Array.from(owner);
   const P = facets.positions, count = facets.count;
   const may = (t) => out[t] < 0 || !only || only.has(out[t]);
-  const result = { owner: out, helical: new Set(), fresh: [], faces: [] };
+  const result = { owner: out, helical: new Set(), fresh: [], faces: [], bands: [], walls: [] };
   const { screws, diag } = findThreads(facets, out, may);
   if (!screws.length) return result;
   const { cen } = partOf(facets);
