@@ -1005,7 +1005,78 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
     if (params) face.params = params;
   }
   result.bands = threadBands(result, out, adjacency, P, diag, () => nextId++);
+  result.walls = wallStrips(result, out, P, diag);
   return result;
+}
+
+/**
+ * WALL STRIPS: a flat wall a thread's groove crosses is cut into strips (the tile's octagon walls: the groove's root,
+ * 11.25 mm out, crosses walls 10.7 mm from the axis on every turn). The paint made each strip a group with a plane of
+ * its own, a few microns apart; they are one face. Near each thread (corners within its outer radius and a margin of
+ * its axis), groups that are flat (every corner within tolerance of one plane) and on one plane become one group (the
+ * largest's label). The export builds the strips as faces on that one plane. Returns [{label, merged: [labels]}].
+ */
+function wallStrips(result, out, P, diag) {
+  const tol = HELIX.SCRAP * diag;
+  const corner = (t, k) => { const o = t * 9 + k * 3; return [P[o], P[o + 1], P[o + 2]]; };
+  const trisOf = new Map();
+  for (let t = 0; t < out.length; t++) if (out[t] >= 0 && !result.helical.has(out[t])) (trisOf.get(out[t]) ?? trisOf.set(out[t], []).get(out[t])).push(t);
+  // each group's plane, when it is flat: area-weighted normal, offset through the centroid, every corner on it
+  const planeOf = new Map();
+  const flat = (g) => {
+    if (planeOf.has(g)) return planeOf.get(g);
+    let n = [0, 0, 0], c = [0, 0, 0], A = 0;
+    for (const t of trisOf.get(g)) {
+      const [a, b, d] = [0, 1, 2].map((k) => corner(t, k)), w = cross(sub(b, a), sub(d, a)), ar = len(w) / 2;
+      n = add(n, w); c = add(c, mul(add(add(a, b), d), ar / 3)); A += ar;
+    }
+    let pl = null;
+    if (A > 0 && len(n) > 0) {
+      const u = unit(n), off = dot(u, mul(c, 1 / A));
+      let ok = true;
+      for (const t of trisOf.get(g)) for (let k = 0; k < 3 && ok; k++) if (Math.abs(dot(u, corner(t, k)) - off) > tol) ok = false;
+      if (ok) pl = { n: u, d: off };
+    }
+    planeOf.set(g, pl);
+    return pl;
+  };
+  const walls = [];
+  const screws = new Map();
+  for (const f of result.faces) {
+    const key = `${f.point.map((v) => v.toFixed(4))}|${f.axis.map((v) => v.toFixed(4))}`;
+    const e = screws.get(key) ?? screws.set(key, { axis: f.axis, point: f.point, faces: [] }).get(key);
+    e.faces.push(f);
+  }
+  const used = new Set();
+  for (const { axis: a, point: q, faces } of screws.values()) {
+    // the thread's reach: its faces' radii and axial span, a margin of a twentieth of the radius round them
+    let rmax = 0, z0 = Infinity, z1 = -Infinity;
+    for (const f of faces) for (const t of f.tris) for (let k = 0; k < 3; k++) {
+      const r = sub(corner(t, k), q), z = dot(r, a);
+      rmax = Math.max(rmax, len(sub(r, mul(a, z)))); z0 = Math.min(z0, z); z1 = Math.max(z1, z);
+    }
+    const margin = 0.05 * rmax;
+    const near = (g) => trisOf.get(g).some((t) => [0, 1, 2].every((k) => {
+      const r = sub(corner(t, k), q), z = dot(r, a);
+      return len(sub(r, mul(a, z))) <= rmax + margin && z >= z0 - margin && z <= z1 + margin;
+    }));
+    const cands = [...trisOf.keys()].filter((g) => !used.has(g) && flat(g) && near(g));
+    // one plane: normals within 1e-6 of parallel, offsets within the tolerance
+    const sets = [];
+    for (const g of cands.sort((x, y) => trisOf.get(y).length - trisOf.get(x).length)) {
+      const p = planeOf.get(g);
+      const hit = sets.find((st) => { const h = planeOf.get(st[0]); return dot(h.n, p.n) > 1 - 1e-6 && Math.abs(h.d - p.d) <= tol; });
+      if (hit) hit.push(g); else sets.push([g]);
+    }
+    for (const st of sets) {
+      for (const g of st) used.add(g);
+      if (st.length < 2) continue;
+      const keep = st[0], rest = new Set(st.slice(1));
+      for (let t = 0; t < out.length; t++) if (rest.has(out[t])) out[t] = keep;
+      walls.push({ label: keep, merged: st.slice(1) });
+    }
+  }
+  return walls;
 }
 
 /**

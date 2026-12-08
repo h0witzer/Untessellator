@@ -46,6 +46,7 @@ if (KNIT) {
   const { typeFinalGroup } = await import('../js/paintCore.js');
   const changed = new Set();
   for (let t = 0; t < owner.length; t++) if (owner[t] !== r.owner[t] && owner[t] >= 0) changed.add(owner[t]);
+  for (const w of r.walls ?? []) changed.add(w.label);   // wall strips joined: one plane over all of them
   for (const g of changed) {
     if (r.helical.has(g) || !surfaces.has(g)) continue;
     const tris = new Set();
