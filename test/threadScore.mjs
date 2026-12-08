@@ -109,7 +109,17 @@ for (const file of readdirSync(TRUTH).filter((f) => f.endsWith('.truth.json')).s
     const spurious = [...groupArea.keys()].filter((gr) => !Ls.has(gr)).length;
     // the export against the true solid
     let vol = null, stepFaces = null;
-    if (existsSync(join(RUN, `${name}.step`))) {
+    if (report.tier === 'faceted') {
+      // a faceted export is the input mesh, triangle for triangle: its volume from the mesh (the divergence theorem),
+      // without reading a STEP of every triangle into OCCT's heap
+      vol = 0;
+      for (let t = 0; t < tf.length; t++) {
+        const o = t * 9, [ax, ay, az, bx, by, bz, cx, cy, cz] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map((k) => P[o + k]);
+        vol += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
+      }
+      vol = Math.abs(vol);
+      stepFaces = tf.length;
+    } else if (existsSync(join(RUN, `${name}.step`))) {
       const shape = readStep(join(RUN, `${name}.step`));
       vol = volume(shape);
       let n = 0;
