@@ -70,6 +70,8 @@ const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a
 const len = (a) => Math.hypot(a[0], a[1], a[2]);
 const unit = (a) => { const l = len(a); return l > 0 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 1]; };
 const TAU = 2 * Math.PI;
+// debug switches, node only: the studio runs this in a browser worker, where `process` does not exist
+const ENV = (typeof process !== 'undefined' && process.env) || {};
 const wrapPi = (x) => x - TAU * Math.round(x / TAU);
 
 /** Two unit vectors completing a to a right-handed frame. */
@@ -752,7 +754,7 @@ function threadsAlong(a, rowsOf, cen, Ar, diag, rand) {
     if (!(Math.sqrt(vr / ws) <= HELIX.BAND_SPREAD * radius) || !(Math.abs(best[0]) >= HELIX.MIN_PITCH * radius)
         || !(Math.abs(best[0]) <= HELIX.MAX_PITCH * radius) || !(radius > 1e-4 * diag) || sectors.size < 6) { misses++; continue; }
     misses = 0;
-    if (process.env.HELIX_TRACE) console.error(JSON.stringify(['thread', a.map((v) => +v.toFixed(3)), I.length, point.map((v) => +v.toFixed(3)), +(best[0] * TAU).toFixed(4), +radius.toFixed(3)]));
+    if (ENV.HELIX_TRACE) console.error(JSON.stringify(['thread', a.map((v) => +v.toFixed(3)), I.length, point.map((v) => +v.toFixed(3)), +(best[0] * TAU).toFixed(4), +radius.toFixed(3)]));
     found.push({ axis: a, point, pitch: best[0], radius, support: I.length, rms: 0, unique: Infinity });
   }
   return found;
@@ -825,8 +827,8 @@ export function findThreads(facets, owner, may = () => true) {
   for (const a of axesDirs) for (const s of threadsAlong(a, rowsOf, cen, Ar, diag, rand)) {
     if (!screws.some((b) => sameScrew(b, s, diag))) screws.push(s);
   }
-  if (process.env.HELIX_DEBUG) console.error('ransac secs', (Date.now() - tA) / 1000);
-  if (process.env.HELIX_DEBUG) console.error('directions', axesDirs.length, '\nscrews', JSON.stringify(screws.map((a) => [a.point.map((v) => +v.toFixed(3)), +(a.pitch * TAU).toFixed(4), +a.radius.toFixed(3)])));
+  if (ENV.HELIX_DEBUG) console.error('ransac secs', (Date.now() - tA) / 1000);
+  if (ENV.HELIX_DEBUG) console.error('directions', axesDirs.length, '\nscrews', JSON.stringify(screws.map((a) => [a.point.map((v) => +v.toFixed(3)), +(a.pitch * TAU).toFixed(4), +a.radius.toFixed(3)])));
   screws.sort((x, y) => y.support - x.support);   // the strongest threads claim their triangles first
   return { screws, diag };
 }
@@ -952,7 +954,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
       for (const t of k.tris) taken[t] = 1;
       result.faces.push({ tris: k.tris, params: k.params, ...k.info });
     }
-    if (process.env.HELIX_DEBUG) console.error('thread', +(screw.pitch * TAU).toFixed(3), screw.point.map((v) => +v.toFixed(2)), 'faces', comps.length, 'kept', result.faces.length, 'secs', (Date.now() - tF) / 1000);
+    if (ENV.HELIX_DEBUG) console.error('thread', +(screw.pitch * TAU).toFixed(3), screw.point.map((v) => +v.toFixed(2)), 'faces', comps.length, 'kept', result.faces.length, 'secs', (Date.now() - tF) / 1000);
   }
   if (!result.faces.length) return result;
 
