@@ -41,6 +41,8 @@ export const HELIX = {
   FACING: 25,            // a triangle a flank takes faces as its helicoid does, within this (degrees): a coarse small
                          // thread is 15 off; a wall is 45 off a flank, a root or crest 28
   SCRAP: 2e-4,           // a scrap joins a thread face when on its helicoid within this share of the diagonal
+  LEAN: 0.5,             // a flat piece touching a wall strip joins it when tilted at most this many degrees off it
+  LEAN_TOL: 3,           // ... and every corner of it lies within this many SCRAP tolerances of the strip's plane
   RANSAC: 500,           // samples per seed
   RADIAL: 0.35,          // a thread's triangles lie within this share of its axis's radius of it
   MIN_PITCH: 0.01,       // |pitch per radian| / mean radius under this: a surface of revolution, not a helix
@@ -1100,8 +1102,34 @@ function wallStrips(result, out, adjacency, P, diag, fresh) {
       // one plane over every strip: the area-weighted mean of theirs
       const all = st.flatMap((g) => trisOf.get(g));
       trisOf.set(keep, all); planeOf.delete(keep);
+      for (const g of rest) trisOf.delete(g);
       walls.push({ label: keep, merged: st.slice(1), params: planeParams(flat(keep) ?? planeOf.get(st[0])) });
     }
+  }
+  // over the whole part: a flat piece the mesh tilted a little off a larger flat face it touches (a wall's corner
+  // triangle, a tenth of a degree off) joins it, when within HELIX.LEAN of its plane and every corner within
+  // HELIX.LEAN_TOL tolerances of it; the larger face keeps its plane
+  const size = (g) => trisOf.get(g)?.length ?? 0;
+  for (const g of [...trisOf.keys()].sort((x, y) => size(x) - size(y))) {
+    const p = trisOf.has(g) && flat(g);
+    if (!p) continue;
+    const touching = new Set();
+    for (const t of trisOf.get(g)) for (const e of adjacency.get(t) ?? []) { const h = out[e.neighbor]; if (h !== g && trisOf.has(h)) touching.add(h); }
+    let best = null;
+    for (const h of touching) {
+      if (size(h) <= size(g)) continue;
+      const q = flat(h);
+      if (!q || dot(q.n, p.n) < Math.cos(HELIX.LEAN * Math.PI / 180)) continue;
+      if (trisOf.get(g).some((t) => [0, 1, 2].some((k) => Math.abs(dot(q.n, corner(t, k)) - q.d) > HELIX.LEAN_TOL * tol))) continue;
+      if (!best || size(h) > size(best)) best = h;
+    }
+    if (best === null) continue;
+    for (const t of trisOf.get(g)) out[t] = best;
+    trisOf.set(best, trisOf.get(best).concat(trisOf.get(g))); trisOf.delete(g);
+    const w = walls.find((x) => x.label === best);
+    if (w) w.merged.push(g, ...(walls.find((x) => x.label === g)?.merged ?? []));
+    else walls.push({ label: best, merged: [g], params: planeParams(planeOf.get(best)) });
+    const i = walls.findIndex((x) => x.label === g); if (i >= 0) walls.splice(i, 1);
   }
   return walls;
 
