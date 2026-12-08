@@ -26,6 +26,8 @@
  *   fitHelical(V, T, { scale })              the exact fit and its B-spline (knit/index.js addFreeform)
  */
 
+import { fitPlane } from './surfaceFitter.js';
+
 export const HELIX = {
   MIN_TRIS: 12,          // a group or face smaller than this is not judged
   VOTE_BAND: 0.1,        // the triangles that vote on a thread's screw: within this share of the seed's radius
@@ -40,9 +42,10 @@ export const HELIX = {
   PIECE_ANGLE: 10,       // a group split into flat pieces: their planes this far apart at least (degrees)
   FACING: 25,            // a triangle a flank takes faces as its helicoid does, within this (degrees): a coarse small
                          // thread is 15 off; a wall is 45 off a flank, a root or crest 28
-  SCRAP: 2e-4,           // a scrap joins a thread face when on its helicoid within this share of the diagonal
-  LEAN: 0.5,             // a flat piece touching a wall strip joins it when tilted at most this many degrees off it
-  LEAN_TOL: 3,           // ... and every corner of it lies within this many SCRAP tolerances of the strip's plane
+  SAME: 2e-4,            // a root or crest band's corners at one radius, a wall strip's corners on one plane, within
+                         // this share of the diagonal. Above the Multiboard tile's own wall scatter (4.3e-5: its
+                         // exporter's), a decade over the truth parts' (true planes 3.9e-7, true bands 4.2e-7); other
+                         // radial triangles come within 1.8e-5 there, so a band needs its normals to turn (BAND_TURN)
   RANSAC: 500,           // samples per seed
   RADIAL: 0.35,          // a thread's triangles lie within this share of its axis's radius of it
   MIN_PITCH: 0.01,       // |pitch per radian| / mean radius under this: a surface of revolution, not a helix
@@ -57,8 +60,10 @@ export const HELIX = {
   PITCH_REL: 0.05,       //   pitches within this share
   CREASE: 35,            // a face does not cross a dihedral angle above this (degrees)
   BAR: 5e-5,             // every vertex within BAR x the part's diagonal of its face's helicoid (3.5 um on a
-                         // 71 mm part). CAD kernels store a helical sweep as a B-spline, good to a few um: the
-                         // Multiboard tile's large threads sit within 0.6 um of exact helicoids, its small one 3 um
+                         // 71 mm part), and a triangle a flank takes the same. Measured (test/makeThreads.mjs parts,
+                         // OCCT coarse and fine and gmsh): all 228 true flanks fit within 4.6e-6, and the nearest
+                         // triangle of any other face, off the flank's edge, sits 2.1e-4 off its helicoid; BAR is a
+                         // decade from either. The Multiboard tile's flanks fit within 0.6 um, its small thread 3 um
   SPANS_PER_TURN: 96,    // B-spline spans per turn along the helix
   MAX_SPANS: 2000,
 };
@@ -946,7 +951,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
       const c = comps[k.i], n0 = c.length;
       for (let i = 0; i < c.length; i++) for (const e of adjacency.get(c[i]) ?? []) {
         const u = e.neighbor;
-        if (taken[u] || !may(u) || !(onFace(k.info, [u], P) <= HELIX.SCRAP * diag) || !facesAlong(k.info, u, P)) continue;
+        if (taken[u] || !may(u) || !(onFace(k.info, [u], P) <= HELIX.BAR * diag) || !facesAlong(k.info, u, P)) continue;
         taken[u] = 1;
         c.push(u);
       }
@@ -997,7 +1002,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
       }
       let best = -1, n = 0;
       for (const [h, k] of [...flanks].sort((x, y) => y[1] - x[1])) {
-        if (onFace(byLabel.get(h), piece, P) <= HELIX.SCRAP * diag) { best = h; grown.add(h); break; }
+        if (onFace(byLabel.get(h), piece, P) <= HELIX.BAR * diag) { best = h; grown.add(h); break; }
       }
       if (best < 0) for (const [h, k] of votes) if (k > n) { best = h; n = k; }
       if (best >= 0) for (const t of piece) out[t] = best;
@@ -1025,7 +1030,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
  */
 function wallStrips(result, out, adjacency, P, diag, fresh) {
   const banded = new Set((result.bands ?? []).map((b) => b.label));
-  const tol = HELIX.SCRAP * diag;
+  const tol = HELIX.SAME * diag;
   const corner = (t, k) => { const o = t * 9 + k * 3; return [P[o], P[o + 1], P[o + 2]]; };
   const trisOf = new Map();
   for (let t = 0; t < out.length; t++) if (out[t] >= 0 && !result.helical.has(out[t]) && !banded.has(out[t])) (trisOf.get(out[t]) ?? trisOf.set(out[t], []).get(out[t])).push(t);
@@ -1106,31 +1111,47 @@ function wallStrips(result, out, adjacency, P, diag, fresh) {
       walls.push({ label: keep, merged: st.slice(1), params: planeParams(flat(keep) ?? planeOf.get(st[0])) });
     }
   }
-  // over the whole part: a flat piece the mesh tilted a little off a larger flat face it touches (a wall's corner
-  // triangle, a tenth of a degree off) joins it, when within HELIX.LEAN of its plane and every corner within
-  // HELIX.LEAN_TOL tolerances of it; the larger face keeps its plane
+  // over the whole part: a flat piece that lies on a larger flat face it touches joins it. "On" is measured, not
+  // chosen: every corner of the piece within the larger face's own scatter about its least-squares plane (the
+  // worst distance of the face's own corners from it). On the Multiboard tile a wall's corner fan of slivers
+  // came out 0.125 degrees off the strip beside it by area-weighted normals, yet sat within 3.04 um of the
+  // strip's plane, as the strip's own corners do (3.04 um), and one plane through both is no worse (3.02 um)
   const size = (g) => trisOf.get(g)?.length ?? 0;
+  const lsq = new Map();
+  const leastSquares = (g) => {
+    if (lsq.has(g)) return lsq.get(g);
+    const vs = new Float64Array(trisOf.get(g).length * 9);
+    trisOf.get(g).forEach((t, i) => { for (let k = 0; k < 9; k++) vs[i * 9 + k] = P[t * 9 + k]; });
+    const { origin, normal } = fitPlane(vs);
+    const pl = { n: normal, d: dot(normal, origin) };
+    pl.scatter = 0;
+    for (let i = 0; i < vs.length; i += 3) pl.scatter = Math.max(pl.scatter, Math.abs(dot(normal, [vs[i], vs[i + 1], vs[i + 2]]) - pl.d));
+    lsq.set(g, pl);
+    return pl;
+  };
+  const took = new Set();
   for (const g of [...trisOf.keys()].sort((x, y) => size(x) - size(y))) {
-    const p = trisOf.has(g) && flat(g);
-    if (!p) continue;
+    if (!trisOf.has(g) || !flat(g)) continue;
     const touching = new Set();
     for (const t of trisOf.get(g)) for (const e of adjacency.get(t) ?? []) { const h = out[e.neighbor]; if (h !== g && trisOf.has(h)) touching.add(h); }
     let best = null;
     for (const h of touching) {
-      if (size(h) <= size(g)) continue;
-      const q = flat(h);
-      if (!q || dot(q.n, p.n) < Math.cos(HELIX.LEAN * Math.PI / 180)) continue;
-      if (trisOf.get(g).some((t) => [0, 1, 2].some((k) => Math.abs(dot(q.n, corner(t, k)) - q.d) > HELIX.LEAN_TOL * tol))) continue;
+      if (size(h) <= size(g) || !flat(h)) continue;
+      const q = leastSquares(h);
+      if (trisOf.get(g).some((t) => [0, 1, 2].some((k) => Math.abs(dot(q.n, corner(t, k)) - q.d) > q.scatter))) continue;
       if (!best || size(h) > size(best)) best = h;
     }
     if (best === null) continue;
     for (const t of trisOf.get(g)) out[t] = best;
     trisOf.set(best, trisOf.get(best).concat(trisOf.get(g))); trisOf.delete(g);
+    planeOf.delete(best); lsq.delete(best); took.add(best); took.delete(g);
     const w = walls.find((x) => x.label === best);
     if (w) w.merged.push(g, ...(walls.find((x) => x.label === g)?.merged ?? []));
-    else walls.push({ label: best, merged: [g], params: planeParams(planeOf.get(best)) });
+    else walls.push({ label: best, merged: [g], params: null });
     const i = walls.findIndex((x) => x.label === g); if (i >= 0) walls.splice(i, 1);
   }
+  // a face that took pieces: its plane the least-squares one through all of its corners
+  for (const w of walls) if (took.has(w.label)) w.params = planeParams(leastSquares(w.label));
   return walls;
 
   function planeParams(pl) { return { origin: mul(pl.n, pl.d), normal: [...pl.n] }; }
@@ -1174,7 +1195,7 @@ function wallStrips(result, out, adjacency, P, diag, fresh) {
  * cylinder, exact. Returns [{label, params: cylinder}]; fresh labels go into result.fresh.
  */
 function threadBands(result, out, adjacency, P, diag, fresh) {
-  const tol = HELIX.SCRAP * diag;
+  const tol = HELIX.SAME * diag;
   const corner = (t, k) => { const o = t * 9 + k * 3; return [P[o], P[o + 1], P[o + 2]]; };
   const bands = [];
   const screws = new Map();

@@ -4,9 +4,7 @@
  * onnxruntime-node in place of the browser runtime. What it writes is what the studio's Export STEP
  * would download after one Auto-paint with the default settings.
  *
- * Usage:  node test/studioExport.mjs <out dir> <file.stl> [<file.stl> ...] [--dump] [--no-axes] [--repair] [--no-helix]
- *
- * --no-helix: no thread pass (js/helical.js helicalMerge after the freeform merge), as before it.
+ * Usage:  node test/studioExport.mjs <out dir> <file.stl> [<file.stl> ...] [--dump] [--no-axes] [--repair]
  *
  * --bodies: the studio's bodies (js/bodies.js findBodies on the welded mesh): each body's triangles turned to face out
  * (a void's in), each body built on its own, as the studio's export does with several; --dump also writes <name>.bodies
@@ -54,8 +52,6 @@ const NO_AXES = args.includes('--no-axes');
 const SYNTHETIC = args.includes('--synthetic');
 const REPAIR = args.includes('--repair');
 const BODIES = args.includes('--bodies');
-const NO_HELIX = args.includes('--no-helix');
-if (NO_HELIX) args.splice(args.indexOf('--no-helix'), 1);
 if (BODIES) args.splice(args.indexOf('--bodies'), 1);
 if (REPAIR) args.splice(args.indexOf('--repair'), 1);
 if (SYNTHETIC) args.splice(args.indexOf('--synthetic'), 1);
@@ -162,7 +158,7 @@ for (const file of FILES) {
   const { freeform, inexactShare } = freeformMerge(fitOwner, facets, adjacency);
   // thread flanks (js/helical.js), as the studio's paint worker does after the merge: each flank one untyped group,
   // which the export gives its thread's helicoid (knit/index.js addHelical)
-  const hel = NO_HELIX ? null : helicalMerge(fitOwner, facets, adjacency);
+  const hel = helicalMerge(fitOwner, facets, adjacency);
   if (hel?.faces.length) {
     for (let t = 0; t < fitOwner.length; t++) if (fitOwner[t] !== hel.owner[t]) { fitOwner[t] = hel.owner[t]; if (owner !== fitOwner && src[t] >= 0) owner[t] = hel.owner[t]; }
     for (const g of hel.helical) freeform.add(g);
