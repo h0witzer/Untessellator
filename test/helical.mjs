@@ -43,6 +43,7 @@ if (KNIT) {
   for (const f of r.faces) surfaces.set(f.label, ['bspline', f.params]);
   // groups that lost triangles to a flank are refitted as the export would: by their type, on what is left
   const { fitRegionAs } = await import('../js/gaussMap.js');
+  const { typeFinalGroup } = await import('../js/paintCore.js');
   const changed = new Set();
   for (let t = 0; t < owner.length; t++) if (owner[t] !== r.owner[t] && owner[t] >= 0) changed.add(owner[t]);
   for (const g of changed) {
@@ -50,8 +51,10 @@ if (KNIT) {
     const tris = new Set();
     for (let t = 0; t < owner.length; t++) if (r.owner[t] === g) tris.add(t);
     if (!tris.size) { surfaces.delete(g); continue; }
-    const fit = fitRegionAs(surfaces.get(g)[0], tris, facets);
-    if (fit.params) surfaces.set(g, [surfaces.get(g)[0], fit.params]); else surfaces.delete(g);
+    // typed again, as the studio types every group the merge changed (paintCore.typeFinalGroup)
+    const type = typeFinalGroup(tris, facets, surfaces.get(g)[0]).type ?? surfaces.get(g)[0];
+    const fit = fitRegionAs(type, tris, facets);
+    if (fit.params) surfaces.set(g, [type, fit.params]); else surfaces.delete(g);
   }
   const oc = await loadOcct();
   const t1 = performance.now();

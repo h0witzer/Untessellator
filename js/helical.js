@@ -495,7 +495,7 @@ export function fitThread(faces, s, { scale, bar = HELIX.BAR } = {}) {
         const params = helicoidSpline(f.V, one);
         if (!params) return null;
         const { axis, point, pitch } = fit.screw;
-        return { i: f.i, params, info: { kind: 'helicoid', axis, point, pitch, lead: pitch * TAU, dev: fit.devs[k], profile: fit.lines[k], flank: cls ? cls[k] : -1 - k, phi: fit.phis[k] } };
+        return { i: f.i, params, info: { kind: 'helicoid', axis, point, pitch, lead: pitch * TAU, dev: fit.devs[k], profile: fit.lines[k], flank: cls ? cls[k] : -1 - k } };
       }).filter(Boolean);
     }
     // the worst offenders out first: a face far off (3 x the tolerance) is no flank of this thread
@@ -931,6 +931,19 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
     const comps = components(cand, adjacency, count).filter((c) => c.length >= HELIX.MIN_TRIS);
     const kept = fitThread(comps.map((c) => indexed(c, P)), screw, { scale: diag, bar });
     if (!goesRound(kept, (k) => comps[k.i], cen)) kept.length = 0;
+    // grown into what other groups hold of the flank: triangles next to a face with every corner on its helicoid
+    // (the paint mixed flank with root into groups no surface fits: the Multiboard tile's small thread)
+    for (const k of kept) for (const t of comps[k.i]) taken[t] = 1;
+    for (const k of kept) {
+      const c = comps[k.i], n0 = c.length;
+      for (let i = 0; i < c.length; i++) for (const e of adjacency.get(c[i]) ?? []) {
+        const u = e.neighbor;
+        if (taken[u] || !may(u) || !(onFace(k.info, [u], P) <= HELIX.SCRAP * diag)) continue;
+        taken[u] = 1;
+        c.push(u);
+      }
+      if (c.length > n0) { const params = respline(k.info, c, P); if (params) k.params = params; }
+    }
     for (const k of joinFlanks(kept, comps, P)) {
       for (const t of k.tris) taken[t] = 1;
       result.faces.push({ tris: k.tris, params: k.params, ...k.info });
@@ -987,19 +1000,26 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
     const face = byLabel.get(h);
     face.tris = [];
     for (let t = 0; t < count; t++) if (out[t] === h) face.tris.push(t);
-    const m = indexed(face.tris, P);
-    const screw = { axis: face.axis, point: face.point, pitch: face.pitch };
-    const phi = unwrapAngles(m.V, m.T, screw).phi;
-    // onto the turn of the face's line (unwrapping starts on any branch)
-    const { R, Z } = unscrew(m.V, screw, phi), { m: lm, d: ld } = face.profile;
-    let mean = 0;
-    for (let i = 0; i < R.length; i++) mean += (lm[0] * R[i] + lm[1] * Z[i] - ld) / R.length;
-    const turn = Math.round(mean / (lm[1] * face.pitch * TAU));
-    if (Number.isFinite(turn)) for (let i = 0; i < phi.length; i++) phi[i] += TAU * turn;
-    const params = helicoidSpline(m.V, { screw, line: face.profile, phi });
+    const params = respline(face, face.tris, P);
     if (params) face.params = params;
   }
   return result;
+}
+
+/**
+ * A thread face's B-spline over the triangles `tris` (indices into the soup P): their angles unwrapped, then moved
+ * onto the turn of the face's profile line (unwrapping starts on any branch). face: {axis, point, pitch, profile}.
+ */
+function respline(face, tris, P) {
+  const m = indexed(tris, P);
+  const screw = { axis: face.axis, point: face.point, pitch: face.pitch };
+  const phi = unwrapAngles(m.V, m.T, screw).phi;
+  const { R, Z } = unscrew(m.V, screw, phi), { m: lm, d: ld } = face.profile;
+  let mean = 0;
+  for (let i = 0; i < R.length; i++) mean += (lm[0] * R[i] + lm[1] * Z[i] - ld) / R.length;
+  const turn = Math.round(mean / (lm[1] * face.pitch * TAU));
+  if (Number.isFinite(turn)) for (let i = 0; i < phi.length; i++) phi[i] += TAU * turn;
+  return helicoidSpline(m.V, { screw, line: face.profile, phi });
 }
 
 /**
@@ -1036,20 +1056,10 @@ function joinFlanks(kept, comps, P) {
   const out = [];
   for (const members of groups.values()) {
     if (members.length === 1) { const k = kept[members[0]]; out.push({ tris: comps[k.i], params: k.params, info: k.info }); continue; }
-    // the union, its angles from its parts (each part's on the flank's turn already)
     const tris = members.flatMap((i) => comps[kept[i].i]);
-    const phiAt = new Map();
-    for (const i of members) {
-      const m = indexed(comps[kept[i].i], P);
-      for (const [c, id] of m.vid) if (!phiAt.has(c)) phiAt.set(c, kept[i].info.phi[id]);
-    }
-    const m = indexed(tris, P);
-    const phi = Float64Array.from(m.V, (_, id) => 0);
-    for (const [c, id] of m.vid) phi[id] = phiAt.get(c);
-    const lead = members.reduce((a, i) => (kept[i].tris ?? comps[kept[i].i]).length > (kept[a].tris ?? comps[kept[a].i]).length ? i : a, members[0]);
-    const info = { ...kept[lead].info, dev: Math.max(...members.map((i) => kept[i].info.dev)), phi };
-    const screw = { axis: info.axis, point: info.point, pitch: info.pitch };
-    const params = helicoidSpline(m.V, { screw, line: info.profile, phi });
+    const lead = members.reduce((a, i) => (comps[kept[i].i].length > comps[kept[a].i].length ? i : a), members[0]);
+    const info = { ...kept[lead].info, dev: Math.max(...members.map((i) => kept[i].info.dev)) };
+    const params = respline(info, tris, P);
     if (!params) { for (const i of members) { const k = kept[i]; out.push({ tris: comps[k.i], params: k.params, info: k.info }); } continue; }
     out.push({ tris, params, info });
   }
@@ -1057,7 +1067,7 @@ function joinFlanks(kept, comps, P) {
 }
 
 /** Largest distance (in the axial half-plane) of the triangles' corners from a thread face's profile line. */
-function onFace(face, tris, P) {
+export function onFace(face, tris, P) {
   if (!face?.profile) return Infinity;
   const { axis: a, point: q, pitch: p, profile: { m, d } } = face;
   const [e1, e2] = frame(a);
