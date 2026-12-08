@@ -167,7 +167,8 @@ for (const file of FILES) {
     for (let t = 0; t < fitOwner.length; t++) if (fitOwner[t] !== hel.owner[t]) { fitOwner[t] = hel.owner[t]; if (owner !== fitOwner && src[t] >= 0) owner[t] = hel.owner[t]; }
     for (const g of hel.helical) freeform.add(g);
   }
-  const bands = new Map((hel?.bands ?? []).map(({ label, params }) => [label, params]));
+  const bands = new Map((hel?.bands ?? []).map(({ label, params }) => [label, ['cylinder', params]]));
+  for (const w of hel?.walls ?? []) if (w.params) bands.set(w.label, ['plane', w.params]);
   const byGroup = new Map();
   for (let t = 0; t < fitOwner.length; t++) if (fitOwner[t] >= 0) (byGroup.get(fitOwner[t]) ?? byGroup.set(fitOwner[t], new Set()).get(fitOwner[t])).add(t);
   const surfaces = new Map();
@@ -177,12 +178,12 @@ for (const file of FILES) {
     if (freeform.has(id)) { typeCount.freeform = (typeCount.freeform ?? 0) + 1; continue; }
     const typed = typeFinalGroup(tris, facets, types.get(id));
     if (typed.changed) retyped++;
-    const type = bands.has(id) ? 'cylinder' : typed.type;
+    const type = bands.has(id) ? bands.get(id)[0] : typed.type;
     typeCount[type ?? 'none'] = (typeCount[type ?? 'none'] ?? 0) + 1;
     if (!type) continue;
     // a thread's root and crest bands: exact cylinders on its axis, as the studio keeps them (helicalMerge's bands)
     const band = bands.get(id);
-    const fit = band ? { params: band } : fitRegionAs(type, tris, facets);
+    const fit = band ? { params: band[1] } : fitRegionAs(type, tris, facets);
     if (!fit.params) continue;
     const p = { ...fit.params };
     for (const k of ['origin', 'axisPoint', 'apex', 'center']) if (p[k]) p[k] = p[k].map((v, a) => v + offset[a]);

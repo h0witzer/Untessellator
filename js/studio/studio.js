@@ -1167,7 +1167,9 @@ async function runAutoPaint() {
       }
     }
     // a thread's root and crest bands: exact cylinders on its axis, kept over what typing would fit them
-    const bands = new Map((merged.bands ?? []).map(({ label, params }) => [made.get(label) ?? label, params]));
+    const bands = new Map((merged.bands ?? []).map(({ label, params }) => [made.get(label) ?? label, ['cylinder', params]]));
+    // a thread's wall strips joined into one group, and flat pieces split from a group: exact planes
+    for (const { label, params } of merged.walls ?? []) bands.set(made.get(label) ?? label, ['plane', params]);
     for (let t = 0; t < joined.length; t++) if (joined[t] !== store.owner[t]) store.assign(t, joined[t]);
     // Caps the repair added join the group around them (caps.js), whatever the fills made of them.
     for (const [t, id] of capOwners(store.owner, caps, current.model.neighbours)) store.assign(t, id);
@@ -1201,8 +1203,8 @@ async function runAutoPaint() {
         if (r.typer) origin.typer = r.typer;
       }
       const band = bands.get(r.id);
-      if (band) group.type = 'cylinder';
-      refit(r.id, byGroup.get(r.id), band ? { params: band, relResidual: 0 } : r.fit);
+      if (band) group.type = band[0];
+      refit(r.id, byGroup.get(r.id), band ? { params: band[1], relResidual: 0 } : r.fit);
     }
     store.commit(`Auto-paint ${result.segments} groups`);
     editOpen = false;

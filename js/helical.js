@@ -37,6 +37,9 @@ export const HELIX = {
   FLANK_ANGLE: 0.01,     // faces on one flank: their profile lines within this angle (radians) ...
   FLANK_TOL: 20,         // ... and offsets within this x the fit tolerance, a whole number of turns apart
   BAND_TURN: 1,          // a thread's root or crest band: its normals turn by more than this (degrees)
+  PIECE_ANGLE: 10,       // a group split into flat pieces: their planes this far apart at least (degrees)
+  FACING: 25,            // a triangle a flank takes faces as its helicoid does, within this (degrees): a coarse small
+                         // thread is 15 off; a wall is 45 off a flank, a root or crest 28
   SCRAP: 2e-4,           // a scrap joins a thread face when on its helicoid within this share of the diagonal
   RANSAC: 500,           // samples per seed
   RADIAL: 0.35,          // a thread's triangles lie within this share of its axis's radius of it
@@ -939,7 +942,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
       const c = comps[k.i], n0 = c.length;
       for (let i = 0; i < c.length; i++) for (const e of adjacency.get(c[i]) ?? []) {
         const u = e.neighbor;
-        if (taken[u] || !may(u) || !(onFace(k.info, [u], P) <= HELIX.SCRAP * diag)) continue;
+        if (taken[u] || !may(u) || !(onFace(k.info, [u], P) <= HELIX.SCRAP * diag) || !facesAlong(k.info, u, P)) continue;
         taken[u] = 1;
         c.push(u);
       }
@@ -1005,7 +1008,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
     if (params) face.params = params;
   }
   result.bands = threadBands(result, out, adjacency, P, diag, () => nextId++);
-  result.walls = wallStrips(result, out, P, diag);
+  result.walls = wallStrips(result, out, adjacency, P, diag, () => nextId++);
   return result;
 }
 
@@ -1016,11 +1019,12 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
  * its axis), groups that are flat (every corner within tolerance of one plane) and on one plane become one group (the
  * largest's label). The export builds the strips as faces on that one plane. Returns [{label, merged: [labels]}].
  */
-function wallStrips(result, out, P, diag) {
+function wallStrips(result, out, adjacency, P, diag, fresh) {
+  const banded = new Set((result.bands ?? []).map((b) => b.label));
   const tol = HELIX.SCRAP * diag;
   const corner = (t, k) => { const o = t * 9 + k * 3; return [P[o], P[o + 1], P[o + 2]]; };
   const trisOf = new Map();
-  for (let t = 0; t < out.length; t++) if (out[t] >= 0 && !result.helical.has(out[t])) (trisOf.get(out[t]) ?? trisOf.set(out[t], []).get(out[t])).push(t);
+  for (let t = 0; t < out.length; t++) if (out[t] >= 0 && !result.helical.has(out[t]) && !banded.has(out[t])) (trisOf.get(out[t]) ?? trisOf.set(out[t], []).get(out[t])).push(t);
   // each group's plane, when it is flat: area-weighted normal, offset through the centroid, every corner on it
   const planeOf = new Map();
   const flat = (g) => {
@@ -1060,6 +1064,21 @@ function wallStrips(result, out, P, diag) {
       const r = sub(corner(t, k), q), z = dot(r, a);
       return len(sub(r, mul(a, z))) <= rmax + margin && z >= z0 - margin && z <= z1 + margin;
     }));
+    // a group of two or three flat pieces far apart in angle (the paint joined faces across an edge and fitted a torus
+    // to them: the tile's side slots) is split into its pieces first, each then a flat group like the rest
+    const split = new Set();
+    for (const g of [...trisOf.keys()].filter((h) => !used.has(h) && !flat(h) && near(h))) {
+      const pieces = flatPieces(trisOf.get(g));
+      if (!pieces) continue;
+      pieces.sort((x, y) => y.length - x.length);
+      pieces.forEach((piece, k) => {
+        let label = g;
+        if (k) { label = fresh(); result.fresh.push(label); for (const t of piece) out[t] = label; }
+        trisOf.set(label, piece);
+        planeOf.delete(label);
+        split.add(label);
+      });
+    }
     const cands = [...trisOf.keys()].filter((g) => !used.has(g) && flat(g) && near(g));
     // one plane: normals within 1e-6 of parallel, offsets within the tolerance
     const sets = [];
@@ -1070,13 +1089,51 @@ function wallStrips(result, out, P, diag) {
     }
     for (const st of sets) {
       for (const g of st) used.add(g);
-      if (st.length < 2) continue;
+      if (st.length < 2) {
+        if (split.has(st[0])) walls.push({ label: st[0], merged: [], params: planeParams(planeOf.get(st[0])) });
+        continue;
+      }
       const keep = st[0], rest = new Set(st.slice(1));
       for (let t = 0; t < out.length; t++) if (rest.has(out[t])) out[t] = keep;
-      walls.push({ label: keep, merged: st.slice(1) });
+      // one plane over every strip: the area-weighted mean of theirs
+      const all = st.flatMap((g) => trisOf.get(g));
+      trisOf.set(keep, all); planeOf.delete(keep);
+      walls.push({ label: keep, merged: st.slice(1), params: planeParams(flat(keep) ?? planeOf.get(st[0])) });
     }
   }
   return walls;
+
+  function planeParams(pl) { return { origin: mul(pl.n, pl.d), normal: [...pl.n] }; }
+
+  // triangles into planes (each triangle's own, joined where one plane holds both within tol): two or three planes
+  // over HELIX.PIECE_ANGLE apart that hold every triangle, as connected pieces; else null
+  function flatPieces(tris) {
+    const planes = [];
+    const at = new Map();
+    for (const t of tris) {
+      const [A, B, C] = [0, 1, 2].map((k) => corner(t, k)), w = cross(sub(B, A), sub(C, A));
+      if (!(len(w) > 0)) continue;
+      const n = unit(w);
+      let hit = planes.findIndex((pl) => dot(pl.n, n) > Math.cos(1e-3) && [A, B, C].every((x) => Math.abs(dot(pl.n, x) - pl.d) <= tol));
+      if (hit < 0) { hit = planes.length; planes.push({ n, d: dot(n, A) }); }
+      at.set(t, hit);
+      if (planes.length > 3) return null;
+    }
+    if (planes.length < 2) return null;
+    for (let i = 0; i < planes.length; i++) for (let j = i + 1; j < planes.length; j++) {
+      if (dot(planes[i].n, planes[j].n) > Math.cos(HELIX.PIECE_ANGLE * Math.PI / 180)) return null;
+    }
+    const pieces = [];
+    for (let k = 0; k < planes.length; k++) {
+      const mark = new Uint8Array(out.length);
+      for (const t of tris) if (at.get(t) === k) mark[t] = 1;
+      for (const piece of components(mark, adjacency, out.length)) pieces.push(piece);
+    }
+    // degenerate triangles (no plane) go with the first piece
+    const placed = new Set(pieces.flat());
+    for (const t of tris) if (!placed.has(t)) pieces[0].push(t);
+    return pieces;
+  }
 }
 
 /**
@@ -1267,6 +1324,27 @@ export function onFace(face, tris, P) {
     worst = Math.max(worst, Math.abs(near));
   }
   return worst;
+}
+
+/**
+ * Whether triangle t faces as a thread face's helicoid does at its centroid (within HELIX.FACING degrees, either
+ * side). The helicoid m0 r + m1 (z - p phi) = d has the gradient m0 e_r + m1 (a - p e_phi / r). A sliver of a wall
+ * along its edge with a flank has its corners on both: its normal tells which it is.
+ */
+export function facesAngle(face, t, P) { return facesAlong(face, t, P, true); }
+function facesAlong(face, t, P, angle = false) {
+  const { axis: a, point: q, pitch: p, profile: { m } } = face;
+  const c = [0, 1, 2].map((k) => { const o = t * 9 + k * 3; return [P[o], P[o + 1], P[o + 2]]; });
+  const w = cross(sub(c[1], c[0]), sub(c[2], c[0])), n = unit(w);
+  // a needle (height under a hundredth of its longest side) has no normal worth the name: its corners decide
+  const long = Math.max(len(sub(c[1], c[0])), len(sub(c[2], c[1])), len(sub(c[0], c[2])));
+  if (len(w) < 0.01 * long * long) return angle ? 0 : true;
+  const x = mul(add(add(c[0], c[1]), c[2]), 1 / 3), r = sub(x, q), rr = sub(r, mul(a, dot(r, a))), rl = len(rr);
+  if (!(rl > 0)) return false;
+  const er = mul(rr, 1 / rl), ephi = cross(a, er);
+  const g = unit(add(add(mul(er, m[0]), mul(a, m[1])), mul(ephi, -m[1] * p / rl)));
+  if (angle) return Math.acos(Math.min(1, Math.abs(dot(n, g)))) * 180 / Math.PI;
+  return Math.abs(dot(n, g)) >= Math.cos(HELIX.FACING * Math.PI / 180);
 }
 
 /** Connected pieces of the marked triangles across dihedral angles under CREASE. */

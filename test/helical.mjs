@@ -59,6 +59,8 @@ if (KNIT) {
   }
   // thread roots and crests: exact cylinders on the thread's axis (helicalMerge's bands)
   for (const b of r.bands ?? []) surfaces.set(b.label, ['cylinder', b.params]);
+  // a thread's wall strips and split pieces: exact planes (helicalMerge's walls)
+  for (const w of r.walls ?? []) if (w.params) surfaces.set(w.label, ['plane', w.params]);
   const oc = await loadOcct();
   const t1 = performance.now();
   const { solid, report } = knitSolid(oc, { positions, labels: r.owner, surfaces }, { freeform: true, deadline: Number(process.env.DEADLINE ?? 150), onProgress: (p) => process.env.PROGRESS && console.error(JSON.stringify(p)) });
