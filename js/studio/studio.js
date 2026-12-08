@@ -1204,7 +1204,7 @@ async function runAutoPaint() {
       }
       const band = bands.get(r.id);
       if (band) group.type = band[0];
-      refit(r.id, byGroup.get(r.id), band ? { params: band[1], relResidual: 0 } : r.fit);
+      refit(r.id, byGroup.get(r.id), band ? { params: band[1], relResidual: 0, thread: true } : r.fit);
     }
     store.commit(`Auto-paint ${result.segments} groups`);
     editOpen = false;
@@ -1315,7 +1315,7 @@ function refit(id, tris = null, fitted = null) {
   const result = fitted ?? fitRegionAs(group.type, fitTriangles(tris ?? store.triangles(id), mesh.synthetic), prepared.mesh.facets);
   // the type goes with the params: a stroke can retype the group before its refit
   group.fit = result.params
-    ? { type: group.type, params: result.params, relResidual: result.relResidual }
+    ? { type: group.type, params: result.params, relResidual: result.relResidual, ...(result.thread ? { thread: true } : {}) }
     : { reason: result.reason ?? 'the fit failed' };
 }
 
@@ -2099,7 +2099,8 @@ function exportDoubts({ positions, labels, surfaces, bodies }) {
     const why = [];
     if (r.flags.includes('off its surface')) why.push(`vertices inside it are up to ${size(r.dev)} off its ${type}`);
     if (r.flags.includes('seam gap')) why.push(`its border runs up to ${size(r.seam)} off its ${type}`);
-    if (r.flags.includes('narrow arc')) why.push(`it covers only ${r.arc.toFixed(0)}° of its ${type}, which a cone, cylinder or torus fit about equally`);
+    // a thread's root or crest band has its thread's axis and radius, not a guess from its own narrow arc
+    if (r.flags.includes('narrow arc') && !mesh.store.groups.get(id)?.fit?.thread) why.push(`it covers only ${r.arc.toFixed(0)}° of its ${type}, which a cone, cylinder or torus fit about equally`);
     if (why.length) groups.set(id, why);
   }
   const m = pf.mesh;
