@@ -59,11 +59,16 @@ export const HELIX = {
   AXIS_DIST: 0.01,       //   axis lines within this share of the part's diagonal,
   PITCH_REL: 0.05,       //   pitches within this share
   CREASE: 35,            // a face does not cross a dihedral angle above this (degrees)
-  BAR: 5e-5,             // every vertex within BAR x the part's diagonal of its face's helicoid (3.5 um on a
-                         // 71 mm part), and a triangle a flank takes the same. Measured (test/makeThreads.mjs parts,
-                         // OCCT coarse and fine and gmsh): all 228 true flanks fit within 4.6e-6, and the nearest
-                         // triangle of any other face, off the flank's edge, sits 2.1e-4 off its helicoid; BAR is a
-                         // decade from either. The Multiboard tile's flanks fit within 0.6 um, its small thread 3 um
+  BAR: 5e-5,             // every vertex within BAR x the part's diagonal of its face's helicoid (3.5 um on a 71 mm
+                         // part). Measured (test/makeThreads.mjs parts, OCCT coarse and fine and gmsh): all 228 true
+                         // flanks fit within 4.6e-6, and the nearest triangle of any other face, off the flank's edge,
+                         // sits 2.1e-4 off its helicoid. The Multiboard tile's flanks fit within 0.6 um, its small
+                         // thread 3 um (4.4e-5)
+  GROW: 1.3e-4,          // a triangle a flank takes from another group (as it grows, or as a scrap) lies on its helicoid
+                         // within this share of the diagonal. Measured on the triangles beside a flank: the Multiboard
+                         // tile's flank triangles sit up to 8.5e-5 off (its exporter's), the nearest of any other face
+                         // 2.1e-4 (truth parts) and 4.5e-4 (the tile); this is the middle of that gap, a factor 1.6
+                         // from either side. BAR, at 5e-5, cuts into the tile's flank triangles
   SPANS_PER_TURN: 96,    // B-spline spans per turn along the helix
   MAX_SPANS: 2000,
 };
@@ -951,7 +956,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
       const c = comps[k.i], n0 = c.length;
       for (let i = 0; i < c.length; i++) for (const e of adjacency.get(c[i]) ?? []) {
         const u = e.neighbor;
-        if (taken[u] || !may(u) || !(onFace(k.info, [u], P) <= HELIX.BAR * diag) || !facesAlong(k.info, u, P)) continue;
+        if (taken[u] || !may(u) || !(onFace(k.info, [u], P) <= HELIX.GROW * diag) || !facesAlong(k.info, u, P)) continue;
         taken[u] = 1;
         c.push(u);
       }
@@ -1002,7 +1007,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
       }
       let best = -1, n = 0;
       for (const [h, k] of [...flanks].sort((x, y) => y[1] - x[1])) {
-        if (onFace(byLabel.get(h), piece, P) <= HELIX.BAR * diag) { best = h; grown.add(h); break; }
+        if (onFace(byLabel.get(h), piece, P) <= HELIX.GROW * diag) { best = h; grown.add(h); break; }
       }
       if (best < 0) for (const [h, k] of votes) if (k > n) { best = h; n = k; }
       if (best >= 0) for (const t of piece) out[t] = best;
