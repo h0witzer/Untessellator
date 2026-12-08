@@ -27,18 +27,21 @@
  */
 
 export const HELIX = {
-  MIN_TRIS: 12,
-  VOTE_BAND: 0.1,
-  MAX_THREADS: 32,
+  MIN_TRIS: 12,          // a group or face smaller than this is not judged
+  VOTE_BAND: 0.1,        // the triangles that vote on a thread's screw: within this share of the seed's radius
+  MAX_THREADS: 32,       // per direction
   MISSES: 8,             // a direction is given up after this many RANSAC winners in a row that are no thread
   BAND_SPREAD: 0.08,     // a thread's flank triangles: rms distance from their mean radius under this share of it
-  DIRECTIONS: 8,         // the largest flat groups' normals and cylinder-like groups' axes tried, of each       // per direction
+  DIRECTIONS: 8,         // the largest flat groups' normals and cylinder-like groups' axes tried, of each
   SEED_FLAT: 0.02,       // a cylinder-like group: its normals' scatter along the axis under this share (about 8 degrees)
-  RANSAC: 500,           // samples per seed        // the triangles that vote on a thread's screw: within this share of the seed's radius
-  RADIAL: 0.35,          // a thread's triangles lie within this share of its axis's radius of it          // a group or face smaller than this is not judged
-  MIN_PITCH: 0.01,
+  FLANK_ANGLE: 0.01,     // faces on one flank: their profile lines within this angle (radians) ...
+  FLANK_TOL: 20,         // ... and offsets within this x the fit tolerance, a whole number of turns apart
+  SCRAP: 2e-4,           // a scrap joins a thread face when on its helicoid within this share of the diagonal
+  RANSAC: 500,           // samples per seed
+  RADIAL: 0.35,          // a thread's triangles lie within this share of its axis's radius of it
+  MIN_PITCH: 0.01,       // |pitch per radian| / mean radius under this: a surface of revolution, not a helix
   MAX_PITCH: 0.6,        // ... over this, no thread (a helix angle over 31 degrees): a chamfer's facets, a ramp
-  VOTE_TOL: 0.003,       // RANSAC: a triangle's own pitch within this x its distance from the axis       // |pitch per radian| / mean radius under this: a surface of revolution, not a helix
+  VOTE_TOL: 0.003,       // RANSAC: a triangle's own pitch within this x its distance from the axis
   PITCH_TOL: 0.25,       // a triangle is on the screw when its own pitch is within this share of the face's
   MIN_AXIAL: 0.08,       // ... and its normal has at least this component along the axis
   RMS_ANGLE: 0.08,       // a group's screw fit: rms of n . v / |v| (about 4.6 degrees: facets are chords)
@@ -380,17 +383,20 @@ function refineLine(V, s0, phi0, iters = 40) {
  * face (angle, offset), against every face's vertices. faces: [{V, phi}] (phi unwrapped about s0's axis).
  * Returns {screw, lines: [{m, d}], devs: [max |residual| per face], res: [Float64Array per face], phis} or null.
  */
-export function jointRefine(faces, s0, iters = 30) {
-  const F = faces.length, np = 5 + 2 * F;
+export function jointRefine(faces, s0, iters = 30, cls = null) {
+  // cls[i]: the line face i uses (faces on one flank share it, their angles already on its turn); default one each
+  cls ??= faces.map((_, i) => i);
+  const C = Math.max(...cls) + 1, np = 5 + 2 * C;
   let base = { ...s0 };
   let phis = faces.map((f) => Float64Array.from(f.phi));
-  const lines = faces.map((f, i) => {
-    const { R, Z } = unscrew(f.V, base, phis[i]);
-    const l = tlsLine(R, Z);
+  const lines = Array.from({ length: C }, (_, c) => {
+    const Rs = [], Zs = [];
+    faces.forEach((f, i) => { if (cls[i] !== c) return; const { R, Z } = unscrew(f.V, base, phis[i]); Rs.push(...R); Zs.push(...Z); });
+    const l = tlsLine(Float64Array.from(Rs), Float64Array.from(Zs));
     return [Math.atan2(l.m[1], l.m[0]), l.d];
   });
   let q = [0, 0, 0, 0, base.pitch, ...lines.flat()];
-  const qf = (qq, i) => [qq[0], qq[1], qq[2], qq[3], qq[4], qq[5 + 2 * i], qq[6 + 2 * i]];
+  const qf = (qq, i) => [qq[0], qq[1], qq[2], qq[3], qq[4], qq[5 + 2 * cls[i]], qq[6 + 2 * cls[i]]];
   const resid = (qq, out = faces.map((f) => new Float64Array(f.V.length))) => {
     const s = screwAt(base, qq);
     faces.forEach((f, i) => profileResiduals(f.V, s, phis[i], qf(qq, i), out[i]));
@@ -406,12 +412,12 @@ export function jointRefine(faces, s0, iters = 30) {
     const H = Array.from({ length: np }, () => new Float64Array(np)), g = new Float64Array(np);
     const s = screwAt(base, q);
     faces.forEach((f, i) => {
-      const th = q[5 + 2 * i];
+      const th = q[5 + 2 * cls[i]];
       const { R, Z } = unscrewNear(f.V, s, phis[i]);
       for (let j = 0; j < f.V.length; j++) {
         const cols = [0, 1, 2, 3, 4].map((k) => Jg[k][i][j]);
         const dth = -Math.sin(th) * R[j] + Math.cos(th) * Z[j];
-        const idx = [0, 1, 2, 3, 4, 5 + 2 * i, 6 + 2 * i];
+        const idx = [0, 1, 2, 3, 4, 5 + 2 * cls[i], 6 + 2 * cls[i]];
         const val = [...cols, dth, -1];
         const r = res[i][j];
         for (let a = 0; a < 7; a++) {
@@ -445,7 +451,7 @@ export function jointRefine(faces, s0, iters = 30) {
   const s = screwAt(base, q);
   return {
     screw: { axis: s.axis, point: s.point, pitch: s.pitch, radius: base.radius },
-    lines: faces.map((_, i) => ({ m: [Math.cos(q[5 + 2 * i]), Math.sin(q[5 + 2 * i])], d: q[6 + 2 * i] })),
+    lines: faces.map((_, i) => ({ m: [Math.cos(q[5 + 2 * cls[i]]), Math.sin(q[5 + 2 * cls[i]])], d: q[6 + 2 * cls[i]] })),
     devs: res.map((r) => r.reduce((a, v) => Math.max(a, Math.abs(v)), 0)),
     res, phis,
   };
@@ -471,16 +477,25 @@ export function fitThread(faces, s, { scale, bar = HELIX.BAR } = {}) {
   let live = faces.map((f, i) => ({ i, V: f.V, phi: unwrapAngles(f.V, f.T, s).phi }));
   const tol = bar * scale;
   for (let round = 0; round < 3 && live.length; round++) {
-    const fit = jointRefine(live, s);
+    let fit = jointRefine(live, s);
     if (!fit || !sameScrew(s, fit.screw, scale)) return [];
     const bad = fit.devs.map((d) => !(d <= tol));
     if (!bad.includes(true)) {
+      // one flank, one surface: faces whose lines agree, a whole number of turns apart, share one line (pieces of a
+      // flank each on a line of its own met at edges two nearly equal surfaces cannot place: corners slid 0.6 mm)
+      const flanks = flankClasses(fit.lines, fit.screw.pitch * TAU, live.map((f) => f.V.length), tol);
+      let cls = null;
+      if (flanks) {
+        const shifted = live.map((f, k) => ({ ...f, phi: fit.phis[k].map((x) => x + TAU * flanks.turns[k]) }));
+        const shared = jointRefine(shifted, fit.screw, 30, flanks.cls);
+        if (shared && sameScrew(s, shared.screw, scale) && shared.devs.every((d) => d <= tol)) { fit = shared; cls = flanks.cls; }
+      }
       return live.map((f, k) => {
         const one = { screw: fit.screw, line: fit.lines[k], phi: fit.phis[k] };
         const params = helicoidSpline(f.V, one);
         if (!params) return null;
         const { axis, point, pitch } = fit.screw;
-        return { i: f.i, params, info: { kind: 'helicoid', axis, point, pitch, lead: pitch * TAU, dev: fit.devs[k], profile: fit.lines[k] } };
+        return { i: f.i, params, info: { kind: 'helicoid', axis, point, pitch, lead: pitch * TAU, dev: fit.devs[k], profile: fit.lines[k], flank: cls ? cls[k] : -1 - k, phi: fit.phis[k] } };
       }).filter(Boolean);
     }
     // the worst offenders out first: a face far off (3 x the tolerance) is no flank of this thread
@@ -488,6 +503,29 @@ export function fitThread(faces, s, { scale, bar = HELIX.BAR } = {}) {
     live = live.filter((_, k) => (far.includes(true) ? !far[k] : !bad[k]));
   }
   return [];
+}
+
+/**
+ * Faces on one flank: lines [{m, d}] whose angles agree and whose offsets differ by a whole number of turns
+ * (a turn moves the line's offset by m[1] x lead). Returns {cls (flank per face), turns (the turns to add to each
+ * face's angles to bring it onto its flank's line)}, or null when no two faces share a flank.
+ */
+function flankClasses(lines, lead, sizes, tol) {
+  const order = sizes.map((_, k) => k).sort((a, b) => sizes[b] - sizes[a]);
+  const cls = new Array(lines.length).fill(-1), turns = new Array(lines.length).fill(0), heads = [];
+  const ang = (l) => Math.atan2(l.m[1], l.m[0]);
+  for (const k of order) {
+    const l = lines[k];
+    for (let c = 0; c < heads.length; c++) {
+      const h = lines[heads[c]];
+      const step = h.m[1] * lead;
+      if (Math.abs(ang(l) - ang(h)) > HELIX.FLANK_ANGLE || !(Math.abs(step) > 1e-12)) continue;
+      const j = Math.round((l.d - h.d) / step);
+      if (Math.abs(l.d - h.d - j * step) <= HELIX.FLANK_TOL * tol) { cls[k] = c; turns[k] = j; break; }
+    }
+    if (cls[k] < 0) { cls[k] = heads.length; heads.push(k); }
+  }
+  return heads.length < lines.length ? { cls, turns } : null;
 }
 
 /** Facet centroids, unit normals and areas of an indexed mesh. */
@@ -893,9 +931,9 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
     const comps = components(cand, adjacency, count).filter((c) => c.length >= HELIX.MIN_TRIS);
     const kept = fitThread(comps.map((c) => indexed(c, P)), screw, { scale: diag, bar });
     if (!goesRound(kept, (k) => comps[k.i], cen)) kept.length = 0;
-    for (const k of kept) {
-      for (const t of comps[k.i]) taken[t] = 1;
-      result.faces.push({ tris: comps[k.i], params: k.params, ...k.info });
+    for (const k of joinFlanks(kept, comps, P)) {
+      for (const t of k.tris) taken[t] = 1;
+      result.faces.push({ tris: k.tris, params: k.params, ...k.info });
     }
     if (process.env.HELIX_DEBUG) console.error('thread', +(screw.pitch * TAU).toFixed(3), screw.point.map((v) => +v.toFixed(2)), 'faces', comps.length, 'kept', result.faces.length, 'secs', (Date.now() - tF) / 1000);
   }
@@ -918,23 +956,124 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
     face.label = label;
     result.helical.add(label);
   }
-  // scraps: what a face left of a group, when small, joins the neighbour it shares most edges with
+  // scraps: what a face left of a group, when small, joins a neighbour. A thread face it lies on first (its own
+  // helicoid within tolerance): slivers of flank the components missed, at a lens tip, went to the wall beside them,
+  // and that wall's corner was then off its plane (the Multiboard tile: 0.33 mm, and none of the edges there built).
+  // Else the neighbour it shares most edges with, as before.
+  const byLabel = new Map(result.faces.map((f) => [f.label, f]));
+  const grown = new Set();
   const rest = new Map();
   for (let t = 0; t < count; t++) if (touched.has(out[t]) && !result.helical.has(out[t])) (rest.get(out[t]) ?? rest.set(out[t], []).get(out[t])).push(t);
   for (const [g, tris] of rest) {
     if (tris.length >= HELIX.MIN_TRIS || tris.length >= 0.25 * sizeOf.get(g)) continue;
     for (const piece of components(Uint8Array.from({ length: count }, (_, t) => (out[t] === g ? 1 : 0)), adjacency, count)) {
-      const votes = new Map();
+      const votes = new Map(), flanks = new Map();
       for (const t of piece) for (const e of adjacency.get(t) ?? []) {
         const h = out[e.neighbor];
-        if (h >= 0 && h !== g && !result.helical.has(h)) votes.set(h, (votes.get(h) ?? 0) + 1);
+        if (h < 0 || h === g) continue;
+        const into = result.helical.has(h) ? flanks : votes;
+        into.set(h, (into.get(h) ?? 0) + 1);
       }
       let best = -1, n = 0;
-      for (const [h, k] of votes) if (k > n) { best = h; n = k; }
+      for (const [h, k] of [...flanks].sort((x, y) => y[1] - x[1])) {
+        if (onFace(byLabel.get(h), piece, P) <= HELIX.SCRAP * diag) { best = h; grown.add(h); break; }
+      }
+      if (best < 0) for (const [h, k] of votes) if (k > n) { best = h; n = k; }
       if (best >= 0) for (const t of piece) out[t] = best;
     }
   }
+  // a face that took scraps: its spline again, over all its triangles (the margins were set from the first ones)
+  for (const h of grown) {
+    const face = byLabel.get(h);
+    face.tris = [];
+    for (let t = 0; t < count; t++) if (out[t] === h) face.tris.push(t);
+    const m = indexed(face.tris, P);
+    const screw = { axis: face.axis, point: face.point, pitch: face.pitch };
+    const phi = unwrapAngles(m.V, m.T, screw).phi;
+    // onto the turn of the face's line (unwrapping starts on any branch)
+    const { R, Z } = unscrew(m.V, screw, phi), { m: lm, d: ld } = face.profile;
+    let mean = 0;
+    for (let i = 0; i < R.length; i++) mean += (lm[0] * R[i] + lm[1] * Z[i] - ld) / R.length;
+    const turn = Math.round(mean / (lm[1] * face.pitch * TAU));
+    if (Number.isFinite(turn)) for (let i = 0; i < phi.length; i++) phi[i] += TAU * turn;
+    const params = helicoidSpline(m.V, { screw, line: face.profile, phi });
+    if (params) face.params = params;
+  }
   return result;
+}
+
+/**
+ * Faces of one flank (fitThread's info.flank, one line) that touch (share a mesh edge: two corners) as one face: two
+ * faces on one surface meet at an edge no kernel can place. kept: fitThread's result over comps (triangle lists).
+ * Returns [{tris, params, info}].
+ */
+function joinFlanks(kept, comps, P) {
+  const key = (t, k) => { const o = t * 9 + k * 3; return `${P[o]},${P[o + 1]},${P[o + 2]}`; };
+  const parent = kept.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const byFlank = new Map();
+  kept.forEach((k, i) => { if (k.info.flank >= 0) (byFlank.get(k.info.flank) ?? byFlank.set(k.info.flank, []).get(k.info.flank)).push(i); });
+  for (const list of byFlank.values()) {
+    if (list.length < 2) continue;
+    const owners = new Map();                 // corner -> the faces of this flank that have it
+    for (const i of list) for (const t of comps[kept[i].i]) for (let k = 0; k < 3; k++) {
+      const c = key(t, k), o = owners.get(c) ?? owners.set(c, new Set()).get(c);
+      o.add(i);
+    }
+    const shared = new Map();
+    for (const o of owners.values()) {
+      if (o.size < 2) continue;
+      const l = [...o];
+      for (let a = 0; a < l.length; a++) for (let b = a + 1; b < l.length; b++) {
+        const pk = `${Math.min(l[a], l[b])}|${Math.max(l[a], l[b])}`;
+        shared.set(pk, (shared.get(pk) ?? 0) + 1);
+      }
+    }
+    for (const [pk, n] of shared) if (n >= 2) { const [a, b] = pk.split('|').map(Number); parent[find(a)] = find(b); }
+  }
+  const groups = new Map();
+  kept.forEach((_, i) => (groups.get(find(i)) ?? groups.set(find(i), []).get(find(i))).push(i));
+  const out = [];
+  for (const members of groups.values()) {
+    if (members.length === 1) { const k = kept[members[0]]; out.push({ tris: comps[k.i], params: k.params, info: k.info }); continue; }
+    // the union, its angles from its parts (each part's on the flank's turn already)
+    const tris = members.flatMap((i) => comps[kept[i].i]);
+    const phiAt = new Map();
+    for (const i of members) {
+      const m = indexed(comps[kept[i].i], P);
+      for (const [c, id] of m.vid) if (!phiAt.has(c)) phiAt.set(c, kept[i].info.phi[id]);
+    }
+    const m = indexed(tris, P);
+    const phi = Float64Array.from(m.V, (_, id) => 0);
+    for (const [c, id] of m.vid) phi[id] = phiAt.get(c);
+    const lead = members.reduce((a, i) => (kept[i].tris ?? comps[kept[i].i]).length > (kept[a].tris ?? comps[kept[a].i]).length ? i : a, members[0]);
+    const info = { ...kept[lead].info, dev: Math.max(...members.map((i) => kept[i].info.dev)), phi };
+    const screw = { axis: info.axis, point: info.point, pitch: info.pitch };
+    const params = helicoidSpline(m.V, { screw, line: info.profile, phi });
+    if (!params) { for (const i of members) { const k = kept[i]; out.push({ tris: comps[k.i], params: k.params, info: k.info }); } continue; }
+    out.push({ tris, params, info });
+  }
+  return out;
+}
+
+/** Largest distance (in the axial half-plane) of the triangles' corners from a thread face's profile line. */
+function onFace(face, tris, P) {
+  if (!face?.profile) return Infinity;
+  const { axis: a, point: q, pitch: p, profile: { m, d } } = face;
+  const [e1, e2] = frame(a);
+  const lead = p * TAU;
+  let worst = 0;
+  for (const t of tris) for (let k = 0; k < 3; k++) {
+    const o = t * 9 + k * 3, r = sub([P[o], P[o + 1], P[o + 2]], q), z = dot(r, a);
+    const rr = sub(r, mul(a, z));
+    const w = z - p * Math.atan2(dot(rr, e2), dot(rr, e1));
+    // the turn this point is on: whichever brings it nearest the line
+    const res = m[0] * len(rr) + m[1] * w - d;
+    const step = m[1] * lead;
+    const near = Math.abs(step) > 1e-12 ? res - step * Math.round(res / step) : res;
+    worst = Math.max(worst, Math.abs(near));
+  }
+  return worst;
 }
 
 /** Connected pieces of the marked triangles across dihedral angles under CREASE. */
