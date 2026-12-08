@@ -23,7 +23,8 @@
  */
 
 import { fitRegionAs } from './gaussMap.js';
-import { surfaceEval, creaseFor, creaseTableFor, lowPolyDefaults, creaseComponent } from './regionGrow.js';
+import { surfaceEval, creaseFor, creaseTableFor, lowPolyDefaults, creaseComponent, crossingSeed,
+         surfaceCross } from './regionGrow.js';
 import { MaxFlow } from './maxflow.js';
 
 const sizeCache = new WeakMap();
@@ -98,14 +99,15 @@ export function cutFrom(seedTri, type, facets, adjacency, graph, opts = {}) {
   const medArea = medianFacetSize(facets) ** 2;
   const C = facets.centroids, N = facets.normals;
 
-  let region;
+  // Creases inside one curved surface are crossed (regionGrow's surfaceCross), as paintFrom does.
+  let region, fit;
   if (opts.seedRegion && opts.seedRegion.size) {
     const allowed = taken ? new Set([...opts.seedRegion].filter((t) => !taken[t])) : opts.seedRegion;
-    region = creaseComponent(seedTri, allowed, adjacency, creaseDeg);
+    ({ region, fit } = crossingSeed(seedTri, allowed, type, facets, adjacency, creaseDeg));
   } else {
     region = seedNeighbourhood(seedTri, adjacency, taken, opts.seedSize ?? 12, creaseDeg);
+    fit = fitRegionAs(type, region, facets);
   }
-  let fit = fitRegionAs(type, region, facets);
   if (fit.degenerate || !fit.params) {
     return { region: new Set([seedTri]), type, params: null, relResidual: Infinity, degenerate: true, reason: fit.reason };
   }
@@ -120,6 +122,8 @@ export function cutFrom(seedTri, type, facets, adjacency, graph, opts = {}) {
   for (let it = 0; it < iterations; it++) {
     const ev = surfaceEval(type, fit.params);
     if (!ev) break;
+    const cross = surfaceCross(type, fit.params, facets, region);
+    const crease = (t, b, angle) => angle >= creaseDeg && !(cross && cross(t, b));
     const score = new Map();
     const scoreOf = (t) => {
       let s = score.get(t);
@@ -146,7 +150,7 @@ export function cutFrom(seedTri, type, facets, adjacency, graph, opts = {}) {
       const t = order[k];
       for (const e of adjacency.get(t) || []) {
         const b = e.neighbor;
-        if (index.has(b) || e.angle >= creaseDeg || (taken && taken[b])) continue;
+        if (index.has(b) || crease(t, b, e.angle) || (taken && taken[b])) continue;
         if (!(scoreOf(b) <= maxScore)) continue;
         push(b);
       }
@@ -164,7 +168,7 @@ export function cutFrom(seedTri, type, facets, adjacency, graph, opts = {}) {
       if (benefit > 0) g.addTweights(i, benefit, 0); else g.addTweights(i, 0, -benefit);
       for (const e of adjacency.get(t) || []) {
         const b = e.neighbor;
-        if (e.angle >= creaseDeg || (taken && taken[b])) continue;   // a free cut
+        if (crease(t, b, e.angle) || (taken && taken[b])) continue;   // a free cut
         const j = index.get(b);
         if (j === undefined) {
           g.addTweights(i, 0, edgeCost(e));                          // b is out: t in cuts this edge
@@ -179,7 +183,7 @@ export function cutFrom(seedTri, type, facets, adjacency, graph, opts = {}) {
 
     const chosen = new Set();
     for (let i = 0; i < order.length; i++) if (g.onSource(i)) chosen.add(order[i]);
-    const grown = creaseComponent(seedTri, chosen, adjacency, creaseDeg);
+    const grown = creaseComponent(seedTri, chosen, adjacency, creaseDeg, null, cross);
     if (grown.size === 0) break;
     const refit = fitRegionAs(type, grown, facets);
     if (refit.degenerate || !refit.params) { region = grown; break; }

@@ -15,7 +15,8 @@
  */
 
 import { buildFacets, buildAdjacency, dot } from './meshCore.js';
-import { paintFrom, surfaceEval, creaseFor, creaseComponent, creaseTableFor } from './regionGrow.js';
+import { paintFrom, surfaceEval, creaseFor, creaseComponent, creaseTableFor, surfaceCross, surfacePredicts,
+         partDiagonal, EXACT_TYPE_BAR } from './regionGrow.js';
 import { fitRegionAs, classifyRegion } from './gaussMap.js';
 import { attachCurvature } from './curvature.js';
 import { buildFeatures, proposeRegion, surfaceHypothesis, fitterFor, patchNeighbours } from './seedNet.js';
@@ -47,25 +48,9 @@ export function preparePaintPositions(positions) {
   return { facets, adjacency, tolD: 0.5 * (sizes[sizes.length >> 1] || 1) };
 }
 
-/**
- * typeFinalGroup's exactness bar, x the part diagonal: a fit whose every vertex is this close is the
- * group's own surface at the mesh's precision (float32 coordinates quantise at ~6e-8 of their size).
- */
-export const EXACT_TYPE_BAR = 1e-6;
-
-const diagonals = new WeakMap();
-function partDiagonal(facets) {
-  if (!diagonals.has(facets)) {
-    const P = facets.positions;
-    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < P.length; i += 3) for (let k = 0; k < 3; k++) {
-      if (P[i + k] < lo[k]) lo[k] = P[i + k];
-      if (P[i + k] > hi[k]) hi[k] = P[i + k];
-    }
-    diagonals.set(facets, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]));
-  }
-  return diagonals.get(facets);
-}
+// typeFinalGroup's exactness bar and the part diagonal live in regionGrow.js (growth crosses creases
+// with the same bar: surfaceCross) and are re-exported here.
+export { EXACT_TYPE_BAR };
 
 /** Largest distance of the vertices of `tris` from a surface, and how many distinct vertices there are. */
 export function vertexDeviation(tris, facets, type, params) {
@@ -138,16 +123,17 @@ export function typeFinalGroup(tris, facets, painted, { bar = EXACT_TYPE_BAR, lo
 export { partDiagonal };
 
 /**
- * The piece of `region` connected to `seed` across edges below `creaseDeg`, through region facets
- * only; when the seed is not in the region, its largest such piece.
+ * The piece of `region` connected to `seed` across edges below `creaseDeg` (or creases `cross`, a
+ * surfaceCross predicate, opens), through region facets only; when the seed is not in the region, its
+ * largest such piece.
  */
-export function connectedPiece(seed, region, adjacency, creaseDeg) {
-  if (region.has(seed)) return creaseComponent(seed, region, adjacency, creaseDeg);
+export function connectedPiece(seed, region, adjacency, creaseDeg, cross = null) {
+  if (region.has(seed)) return creaseComponent(seed, region, adjacency, creaseDeg, null, cross);
   const seen = new Set();
   let best = new Set();
   for (const t of region) {
     if (seen.has(t)) continue;
-    const piece = creaseComponent(t, region, adjacency, creaseDeg);
+    const piece = creaseComponent(t, region, adjacency, creaseDeg, null, cross);
     for (const u of piece) seen.add(u);
     if (piece.size > best.size) best = piece;
   }
@@ -294,7 +280,8 @@ export async function refineFill(seed, fitter, region, mesh, runner, taken = nul
   // The refiner's per-facet membership, for callers that keep a confidence per painted facet.
   o.onMember?.(member);
   keep.add(seed);
-  const refined = creaseComponent(seed, keep, adjacency, creaseFor(creaseTableFor(adjacency), fitter));
+  const refined = creaseComponent(seed, keep, adjacency, creaseFor(creaseTableFor(adjacency), fitter), null,
+                                  surfaceCross(fitter, fit.params, facets, region));
   if (!o.crf) return refined;
   // Edge ids and lengths for the cut, built once per mesh.
   mesh.graph ??= attachEdgeGraph(facets.positions, facets, adjacency);
@@ -352,7 +339,24 @@ export async function paintWith(runner, seed, mesh, { method, type, taken = null
   // 50 -> 52% OCCT, 42 -> 46% NURBS, 36 -> 42% gmsh, 31 -> 29% game.
   let kind = type;
   if (type === 'auto') {
-    const cls = classifyRegion(creaseComponent(seed, p.region, adjacency, FREEFORM_CREASE), facets);
+    const piece = creaseComponent(seed, p.region, adjacency, FREEFORM_CREASE);
+    let cls = classifyRegion(piece, facets);
+    // A starved curved face (each step between facets a crease) leaves a piece of one flat strip, which
+    // types as a plane. When the piece is not itself exactly a curved surface, a curved surface fitted
+    // exactly to the whole proposal (surfaceCross's evidence rule) that carries the piece further types it,
+    // if the same type fitted to what it carries the piece to, without the piece, predicts the piece
+    // (surfacePredicts): a box corner fits a cylinder exactly but one face does not predict the other.
+    // On the 1 µm corpora, over the parts crease crossing changes: SolidCraft-meshed 5 -> 10 matched,
+    // uniform Onshape 0 -> 3, OCCT 30 -> 30. Without surfacePredicts SolidCraft got 15 but OCCT 27
+    // (box corners and prisms typed cylinders).
+    if (piece.size < p.region.size && !(cls.params && surfaceCross(cls.type, cls.params, facets, piece))) {
+      const whole = classifyRegion(p.region, facets);
+      const cross = whole.params && surfaceCross(whole.type, whole.params, facets, p.region);
+      if (cross) {
+        const rest = new Set([...creaseComponent(seed, p.region, adjacency, FREEFORM_CREASE, null, cross)].filter((t) => !piece.has(t)));
+        if (surfacePredicts(whole.type, rest, piece, facets)) cls = whole;
+      }
+    }
     const modelKind = fitterFor(p.type);
     let chosen = cls.type;
     if (modelKind) {
@@ -370,10 +374,11 @@ export async function paintWith(runner, seed, mesh, { method, type, taken = null
   }
   out.fitter = kind;
 
+  let params = null;   // the fill's surface, when the method reports one
   if (method === 'plain') {
-    out.region = paintFrom(seed, kind, facets, adjacency, { ...grow, taken }).region;
+    ({ region: out.region, params } = paintFrom(seed, kind, facets, adjacency, { ...grow, taken }));
   } else if (method === 'model') {
-    out.region = paintFrom(seed, kind, facets, adjacency, { ...grow, seedRegion: p.region, taken }).region;
+    ({ region: out.region, params } = paintFrom(seed, kind, facets, adjacency, { ...grow, seedRegion: p.region, taken }));
   } else if (method === 'veto') {
     const r = await paintWithVeto(seed, kind, mesh, p.region, runner, taken, extended);
     out.region = r.region;
@@ -394,7 +399,7 @@ export async function paintWith(runner, seed, mesh, { method, type, taken = null
       out.fitter = hyp.type;
     }
     if (method === 'hyp') {
-      out.region = paintFrom(seed, out.fitter, facets, adjacency, { ...grow, seedRegion: start, taken }).region;
+      ({ region: out.region, params } = paintFrom(seed, out.fitter, facets, adjacency, { ...grow, seedRegion: start, taken }));
     } else {
       const r = await paintWithVeto(seed, out.fitter, mesh, start, runner, taken, extended);
       out.region = r.region;
@@ -406,7 +411,8 @@ export async function paintWith(runner, seed, mesh, { method, type, taken = null
   // facets that did not fit can leave pieces joined only through triangles the fill rejected; a
   // group in two pieces would be a face in two pieces. Keep the seed's piece (or the largest), and
   // leave the rest unpainted for another fill.
-  out.region = connectedPiece(seed, out.region, adjacency, creaseFor(creaseTableFor(adjacency),out.fitter));
+  out.region = connectedPiece(seed, out.region, adjacency, creaseFor(creaseTableFor(adjacency),out.fitter),
+                              params && surfaceCross(out.fitter, params, facets, out.region));
 
   if (refine?.runner && !(taken && taken[seed])) {
     const { runner: refineRunner, ...refineOpts } = refine;

@@ -111,7 +111,7 @@
  */
 
 import { fitRegionAs } from './gaussMap.js';
-import { dot, cross, sub, norm, normalize } from './meshCore.js';
+import { dot, cross, sub, norm, normalize, eigen3 } from './meshCore.js';
 
 const TYPES = ['plane', 'cylinder', 'cone', 'sphere', 'torus'];
 
@@ -234,7 +234,8 @@ const normalOf = (facets, t) =>
  * @param {number} cosTolA min |cos| between facet normal and surface normal
  * @param {Uint8Array} taken  facets already committed to another region
  */
-function growOn(seed, facets, adjacency, type, params, tolD, cosTolA, taken, creaseDeg = Infinity, wall = null) {
+function growOn(seed, facets, adjacency, type, params, tolD, cosTolA, taken, creaseDeg = Infinity, wall = null,
+                cross = null) {
   const ev = surfaceEval(type, params);
   if (!ev) return new Set();
 
@@ -253,8 +254,9 @@ function growOn(seed, facets, adjacency, type, params, tolD, cosTolA, taken, cre
     for (const e of adjacency.get(t) || []) {
       const nb = e.neighbor;
       if (taken[nb] || region.has(nb)) continue;
-      // A crease (or, with `wall`, a curvature jump) is a wall, whatever the fit says.
-      if (e.angle >= creaseDeg || (wall && wall(t, e))) continue;
+      // A crease (or, with `wall`, a curvature jump) is a wall, whatever the fit says, unless both
+      // triangles lie exactly on the surface (`cross`: surfaceCross).
+      if (blocked(t, e, creaseDeg, wall, cross)) continue;
       if (!fits(nb)) continue;
       region.add(nb);
       queue.push(nb);
@@ -396,11 +398,148 @@ export function creaseFor(crease, type) {
 }
 
 /**
- * The triangles of `allowed` reachable from `seed` without crossing an edge whose dihedral is
- * at or above `creaseDeg`. The seed itself is always included. With no barrier (Infinity)
- * nothing is cut.
+ * The exactness bar, x the part diagonal: a fit whose every vertex is this close is the group's own
+ * surface at the mesh's precision (float32 coordinates quantise at ~6e-8 of their size).
  */
-export function creaseComponent(seed, allowed, adjacency, creaseDeg, wall = null) {
+export const EXACT_TYPE_BAR = 1e-6;
+
+const diagonals = new WeakMap();
+/** The diagonal of the part's bounding box, cached per facets object. */
+export function partDiagonal(facets) {
+  if (!diagonals.has(facets)) {
+    const P = facets.positions;
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < P.length; i += 3) for (let k = 0; k < 3; k++) {
+      if (P[i + k] < lo[k]) lo[k] = P[i + k];
+      if (P[i + k] > hi[k]) hi[k] = P[i + k];
+    }
+    diagonals.set(facets, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]));
+  }
+  return diagonals.get(facets);
+}
+
+/** Degrees of freedom of the curved primitives. */
+const CURVED_DOF = { cylinder: 5, cone: 6, sphere: 4, torus: 7 };
+
+
+/**
+ * SURFACE CROSSING: a crease inside a curved face is a coarse tessellation, not a boundary. A
+ * tessellator puts every vertex ON the face's surface, so where the two triangles of a crease edge
+ * have all six vertices on the fill's fitted surface (within EXACT_TYPE_BAR x the part diagonal),
+ * they are the same surface whatever the dihedral between them, and growth may cross. A real face
+ * boundary has at least one vertex off the surface unless the neighbouring face is the same surface.
+ *
+ * The fit is evidence only when it is exact on MORE distinct vertices of `region` than the type has
+ * degrees of freedom: with no more vertices than parameters any surface passes through them. That is
+ * looser than typeFinalGroup's 3 x, which decides between types (a low-poly cylinder's 7-10 vertices
+ * also lie on a torus); here the type is chosen, and the question is only whether two triangles lie on
+ * one surface. A starved half-cylinder of five strips has 12 vertices, under 3 x 5.
+ * Nor is it evidence when the exact vertices are coplanar (within the same bar): two rulings of a
+ * cylinder sliver, or the circle where a fillet meets a flat, lie on every cylinder or torus through
+ * them AND on a plane, so they fix no curved surface (uniform Onshape: a sliver typed cylinder through
+ * its two rulings spilled 45 -> 298 facets onto the tangent plane; Plasticity: a flat typed torus).
+ * With paintWith's typing of starved pieces, on the CAD-style fill test (test/growEval.mjs
+ * studio:model+r, onshape_eval_cad) SolidCraft clean fills 71.4 -> 75.2%, uniform Onshape 83.9 -> 84.9%,
+ * OCCT 93.2 -> 93.4%; on the four-mesher set (fill_eval) game-style meshes 50.3 -> 59.2%, OCCT, NURBS
+ * and gmsh within one fill. Requiring 3 x the vertices instead cost SolidCraft 1.4 points.
+ * Without that evidence, or for planes (a plane face has no dihedral inside it), there is no crossing: null.
+ *
+ * @returns {((t: number, nb: number) => boolean)|null}
+ */
+export function surfaceCross(type, params, facets, region, { bar = EXACT_TYPE_BAR } = {}) {
+  const dof = CURVED_DOF[type];
+  if (!dof || !params) return null;
+  const ev = surfaceEval(type, params);
+  if (!ev) return null;
+  const tol = bar * partDiagonal(facets);
+  const P = facets.positions;
+  const memo = new Map();
+  const on = (t) => {
+    let v = memo.get(t);
+    if (v === undefined) {
+      v = true;
+      for (let k = 0; k < 3 && v; k++) {
+        const o = t * 9 + k * 3;
+        if (!(Math.abs(ev.distance([P[o], P[o + 1], P[o + 2]])) <= tol)) v = false;
+      }
+      memo.set(t, v);
+    }
+    return v;
+  };
+  const exact = new Map();   // distinct exact vertices -> offset in positions
+  const crosses = (a, b) => on(a) && on(b);
+  let check = dof + 1;
+  for (const t of region) {
+    if (!on(t)) continue;
+    for (let k = 0; k < 3; k++) {
+      const o = t * 9 + k * 3;
+      exact.set(P[o] + '_' + P[o + 1] + '_' + P[o + 2], o);
+    }
+    if (exact.size >= check) {
+      if (!coplanar(exact, P, tol)) return crosses;
+      check = 2 * exact.size;
+    }
+  }
+  return exact.size > dof && !coplanar(exact, P, tol) ? crosses : null;
+}
+
+/**
+ * HELD-OUT EVIDENCE: whether a `type` surface fitted to `from` alone passes within EXACT_TYPE_BAR x the part
+ * diagonal through every vertex of `to` that `from` does not have (and there is at least one). A fit exact on
+ * the very vertices it was fitted to proves nothing when they leave it no freedom: a cylinder passes exactly
+ * through ANY three parallel edges (a box corner), or through two rulings and one stray vertex. Predicting
+ * vertices the fit never saw does; the vertices `to` shares with `from` were seen.
+ */
+export function surfacePredicts(type, from, to, facets, { bar = EXACT_TYPE_BAR } = {}) {
+  if (!CURVED_DOF[type] || !from.size || !to.size) return false;
+  const P = facets.positions;
+  const key = (o) => P[o] + '_' + P[o + 1] + '_' + P[o + 2];
+  const seen = new Set();
+  for (const t of from) for (let k = 0; k < 3; k++) seen.add(key(t * 9 + k * 3));
+  const unseen = [];
+  for (const t of to) {
+    for (let k = 0; k < 3; k++) {
+      const o = t * 9 + k * 3;
+      if (!seen.has(key(o))) unseen.push(o);
+    }
+  }
+  if (!unseen.length) return false;
+  const fit = fitRegionAs(type, from, facets);
+  if (fit.degenerate || !fit.params) return false;
+  const ev = surfaceEval(type, fit.params);
+  if (!ev) return false;
+  const tol = bar * partDiagonal(facets);
+  return unseen.every((o) => Math.abs(ev.distance([P[o], P[o + 1], P[o + 2]])) <= tol);
+}
+
+/** Whether the points (offsets into `P`) lie within `tol` of their least-squares plane. */
+function coplanar(points, P, tol) {
+  let cx = 0, cy = 0, cz = 0;
+  for (const o of points.values()) { cx += P[o]; cy += P[o + 1]; cz += P[o + 2]; }
+  const n = points.size;
+  cx /= n; cy /= n; cz /= n;
+  let c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0;
+  for (const o of points.values()) {
+    const dx = P[o] - cx, dy = P[o + 1] - cy, dz = P[o + 2] - cz;
+    c00 += dx * dx; c01 += dx * dy; c02 += dx * dz; c11 += dy * dy; c12 += dy * dz; c22 += dz * dz;
+  }
+  const normal = eigen3([c00, c01, c02, c11, c12, c22]).vectors[0];
+  for (const o of points.values()) {
+    if (Math.abs((P[o] - cx) * normal[0] + (P[o + 1] - cy) * normal[1] + (P[o + 2] - cz) * normal[2]) > tol) return false;
+  }
+  return true;
+}
+
+/** An edge growth may not cross: a crease that `cross` does not open, or a wall. */
+const blocked = (t, e, creaseDeg, wall, cross) =>
+  (e.angle >= creaseDeg && !(cross && cross(t, e.neighbor))) || !!(wall && wall(t, e));
+
+/**
+ * The triangles of `allowed` reachable from `seed` without crossing an edge whose dihedral is
+ * at or above `creaseDeg` (unless `cross`, a surfaceCross predicate, opens it). The seed itself is
+ * always included. With no barrier (Infinity) nothing is cut.
+ */
+export function creaseComponent(seed, allowed, adjacency, creaseDeg, wall = null, cross = null) {
   const out = new Set([seed]);
   if (!Number.isFinite(creaseDeg) && !wall) {
     for (const t of allowed) out.add(t);
@@ -410,12 +549,36 @@ export function creaseComponent(seed, allowed, adjacency, creaseDeg, wall = null
   while (stack.length) {
     const t = stack.pop();
     for (const e of adjacency.get(t) || []) {
-      if (e.angle >= creaseDeg || out.has(e.neighbor) || !allowed.has(e.neighbor) || (wall && wall(t, e))) continue;
+      if (out.has(e.neighbor) || !allowed.has(e.neighbor) || blocked(t, e, creaseDeg, wall, cross)) continue;
       out.add(e.neighbor);
       stack.push(e.neighbor);
     }
   }
   return out;
+}
+
+/**
+ * A fill's first region: the crease component of `pool` around the seed, widened across creases
+ * inside one curved surface (surfaceCross). The crossing surface comes from the component's own fit
+ * when that is exact; otherwise from a fit of the whole pool, because a starved curved face (a hole
+ * of a few facets per turn, each step a crease) leaves a component of one strip, which no curved
+ * surface can be fitted to. Returns { region, fit }.
+ */
+export function crossingSeed(seedTri, pool, type, facets, adjacency, creaseDeg, wall = null) {
+  let region = creaseComponent(seedTri, pool, adjacency, creaseDeg, wall);
+  let fit = fitRegionAs(type, region, facets);
+  if (!CURVED_DOF[type] || !Number.isFinite(creaseDeg) || region.size >= pool.size) return { region, fit };
+  const ok = (f) => f && !f.degenerate && f.params;
+  let cross = ok(fit) ? surfaceCross(type, fit.params, facets, region) : null;
+  if (!cross) {
+    const whole = fitRegionAs(type, pool, facets);
+    cross = ok(whole) ? surfaceCross(type, whole.params, facets, pool) : null;
+  }
+  if (!cross) return { region, fit };
+  const wider = creaseComponent(seedTri, pool, adjacency, creaseDeg, wall, cross);
+  if (wider.size <= region.size) return { region, fit };
+  const refit = fitRegionAs(type, wider, facets);
+  return ok(refit) ? { region: wider, fit: refit } : { region, fit };
 }
 
 const facetSizeCache = new WeakMap();
@@ -615,15 +778,22 @@ export function paintFrom(seedTri, type, facets, adjacency, opts = {}) {
   // crossing a crease, or a proposal spanning a bend would carry the fill over it.
   // Taken facets come out BEFORE the component is found: a component found through them and then
   // cut would leave pieces joined only across another group, and growth would paint both.
-  let region;
+  // A crease inside one curved surface is crossed (surfaceCross, crossingSeed).
+  let region, fit;
   if (opts.seedRegion && opts.seedRegion.size) {
     const allowed = opts.taken ? new Set([...opts.seedRegion].filter((t) => !opts.taken[t])) : opts.seedRegion;
-    region = creaseComponent(seedTri, allowed, adjacency, creaseDeg, wall);
+    ({ region, fit } = crossingSeed(seedTri, allowed, type, facets, adjacency, creaseDeg, wall));
   } else {
     region = neighbourhood(seedTri, adjacency, none, opts.seedSize ?? 12, creaseDeg, wall);
+    fit = fitRegionAs(type, region, facets);
+    // Without a proposal, a click on a starved curved face gets a crease-bounded patch of one strip;
+    // the plain neighbourhood, cut where it leaves the surface, is the alternative.
+    if (CURVED_DOF[type] && (fit.degenerate || !fit.params || !surfaceCross(type, fit.params, facets, region))) {
+      const plain = neighbourhood(seedTri, adjacency, none, opts.seedSize ?? 12, Infinity, wall);
+      const wide = crossingSeed(seedTri, plain, type, facets, adjacency, creaseDeg, wall);
+      if (wide.region.size > region.size && !wide.fit.degenerate && wide.fit.params) ({ region, fit } = wide);
+    }
   }
-
-  let fit = fitRegionAs(type, region, facets);
   if (fit.degenerate || !fit.params) {
     return { region: new Set([seedTri]), type, params: null,
              relResidual: Infinity, degenerate: true, reason: fit.reason };
@@ -633,8 +803,9 @@ export function paintFrom(seedTri, type, facets, adjacency, opts = {}) {
   // face, so alternate growing and refitting until the region stops changing.
   // Each refit sees more of the surface and claims more of it in turn.
   for (let i = 0; i < iterations; i++) {
+    const cross = surfaceCross(type, fit.params, facets, region);
     const grown = growOn(region, facets, adjacency, type, fit.params,
-                         tolD, cosTolA, none, creaseDeg, wall);
+                         tolD, cosTolA, none, creaseDeg, wall, cross);
     if (grown.size === 0) break;
 
     const refit = fitRegionAs(type, grown, facets);
