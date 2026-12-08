@@ -1158,14 +1158,16 @@ async function runAutoPaint() {
     if (mesh !== current) throw new Error('another mesh was opened');
     const joined = merged.owner, freeform = new Set(merged.freeform);
     // thread flanks the merge made groups of their own (js/helical.js): new labels become new untyped groups
-    if (merged.fresh?.length) {
-      const made = new Map(merged.fresh.map((label) => [label, store.create(null).id]));
+    const made = new Map((merged.fresh ?? []).map((label) => [label, store.create(null).id]));
+    if (made.size) {
       for (let t = 0; t < joined.length; t++) if (made.has(joined[t])) joined[t] = made.get(joined[t]);
       for (const [label, id] of made) {
         created.push(id);
         if (freeform.delete(label)) freeform.add(id);
       }
     }
+    // a thread's root and crest bands: exact cylinders on its axis, kept over what typing would fit them
+    const bands = new Map((merged.bands ?? []).map(({ label, params }) => [made.get(label) ?? label, params]));
     for (let t = 0; t < joined.length; t++) if (joined[t] !== store.owner[t]) store.assign(t, joined[t]);
     // Caps the repair added join the group around them (caps.js), whatever the fills made of them.
     for (const [t, id] of capOwners(store.owner, caps, current.model.neighbours)) store.assign(t, id);
@@ -1198,7 +1200,9 @@ async function runAutoPaint() {
         origin.typedBy = r.typedBy;
         if (r.typer) origin.typer = r.typer;
       }
-      refit(r.id, byGroup.get(r.id), r.fit);
+      const band = bands.get(r.id);
+      if (band) group.type = 'cylinder';
+      refit(r.id, byGroup.get(r.id), band ? { params: band, relResidual: 0 } : r.fit);
     }
     store.commit(`Auto-paint ${result.segments} groups`);
     editOpen = false;

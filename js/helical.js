@@ -36,6 +36,7 @@ export const HELIX = {
   SEED_FLAT: 0.02,       // a cylinder-like group: its normals' scatter along the axis under this share (about 8 degrees)
   FLANK_ANGLE: 0.01,     // faces on one flank: their profile lines within this angle (radians) ...
   FLANK_TOL: 20,         // ... and offsets within this x the fit tolerance, a whole number of turns apart
+  BAND_TURN: 1,          // a thread's root or crest band: its normals turn by more than this (degrees)
   SCRAP: 2e-4,           // a scrap joins a thread face when on its helicoid within this share of the diagonal
   RANSAC: 500,           // samples per seed
   RADIAL: 0.35,          // a thread's triangles lie within this share of its axis's radius of it
@@ -1003,7 +1004,118 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
     const params = respline(face, face.tris, P);
     if (params) face.params = params;
   }
+  result.bands = threadBands(result, out, adjacency, P, diag, () => nextId++);
   return result;
+}
+
+/**
+ * BANDS: beside a thread, the triangles of a group that lie at one radius from its axis (every corner, a radial
+ * normal) are its root or crest, a cylinder on the thread's own axis. The paint joined root and crest into one group
+ * (no surface fits both: a cone of half a degree came out) and fitted narrow bands with tilted axes. A group's bands
+ * are split from it (the largest keeps its label, a fresh one for each other connected piece) and each gets that
+ * cylinder, exact. Returns [{label, params: cylinder}]; fresh labels go into result.fresh.
+ */
+function threadBands(result, out, adjacency, P, diag, fresh) {
+  const tol = HELIX.SCRAP * diag;
+  const corner = (t, k) => { const o = t * 9 + k * 3; return [P[o], P[o + 1], P[o + 2]]; };
+  const bands = [];
+  const screws = new Map();
+  for (const f of result.faces) {
+    const key = `${f.point.map((v) => v.toFixed(4))}|${f.axis.map((v) => v.toFixed(4))}`;
+    (screws.get(key) ?? screws.set(key, { axis: f.axis, point: f.point, faces: [] }).get(key)).faces.push(f);
+  }
+  const done = new Set();
+  for (const { axis: a, point: q, faces } of screws.values()) {
+    const radius = (x) => { const r = sub(x, q); return len(sub(r, mul(a, dot(r, a)))); };
+    // a band goes round the axis: its normals turn. A flat wall near its nearest point to the axis has corners at
+    // one radius and a radial normal too (the tile's octagon walls, 10.70 mm from a crest of 10.72: five slivers)
+    const turns = (piece) => {
+      const ns = piece.map((t) => { const [A, B, C] = [0, 1, 2].map((k) => corner(t, k)); return unit(cross(sub(B, A), sub(C, A))); });
+      const m = unit(ns.reduce((acc, n) => add(acc, n), [0, 0, 0]));
+      return ns.some((n) => dot(n, m) < Math.cos(HELIX.BAND_TURN * Math.PI / 180));
+    };
+    // the groups beside this thread's faces
+    const beside = new Set();
+    for (const f of faces) for (const t of f.tris) for (const e of adjacency.get(t) ?? []) {
+      const g = out[e.neighbor];
+      if (g >= 0 && !result.helical.has(g) && !done.has(g)) beside.add(g);
+    }
+    if (!beside.size) continue;
+    const trisOf = new Map([...beside].map((g) => [g, []]));
+    for (let t = 0; t < out.length; t++) trisOf.get(out[t])?.push(t);
+    for (const [g, tris] of trisOf) {
+      done.add(g);
+      // each triangle at one radius with a radial normal: its radius, else null
+      const at = tris.map((t) => {
+        const rs = [0, 1, 2].map((k) => radius(corner(t, k)));
+        if (Math.max(...rs) - Math.min(...rs) > tol) return null;
+        const [A, B, C] = [0, 1, 2].map((k) => corner(t, k));
+        const n = cross(sub(B, A), sub(C, A)), nl = len(n);
+        if (!(nl > 0)) return null;
+        const c = mul(add(add(A, B), C), 1 / 3), r = sub(c, q), rad = sub(r, mul(a, dot(r, a))), rl = len(rad);
+        return Math.abs(dot(n, rad)) >= 0.98 * nl * rl ? (rs[0] + rs[1] + rs[2]) / 3 : null;
+      });
+      // radii into clusters (sorted, a gap over tol starts the next)
+      const order = tris.map((_, i) => i).filter((i) => at[i] !== null).sort((x, y) => at[x] - at[y]);
+      const clusters = [];
+      for (const i of order) {
+        const last = clusters[clusters.length - 1];
+        if (last && at[i] - at[last[last.length - 1]] <= tol) last.push(i); else clusters.push([i]);
+      }
+      const pieces = [];
+      for (const cl of clusters) {
+        if (cl.length < 3) continue;
+        const mark = new Uint8Array(out.length);
+        for (const i of cl) mark[tris[i]] = 1;
+        const rad = cl.reduce((acc, i) => acc + at[i], 0) / cl.length;
+        for (const piece of components(mark, adjacency, out.length)) if (piece.length >= 3 && turns(piece)) pieces.push({ piece, rad });
+      }
+      if (!pieces.length) continue;
+      pieces.sort((x, y) => y.piece.length - x.piece.length);
+      // the group keeps its label for its largest band when its bands are all of it, else for the rest
+      const covered = pieces.reduce((acc, x) => acc + x.piece.length, 0) === tris.length;
+      const keep = covered ? 0 : -1;
+      pieces.forEach(({ piece, rad }, k) => {
+        let label = g;
+        if (k !== keep) { label = fresh(); result.fresh.push(label); for (const t of piece) out[t] = label; }
+        bands.push({ label, params: { axis: [...a], axisPoint: [...q], radius: rad }, screw: a });
+      });
+    }
+  }
+  // bands of one cylinder that touch are one face (two faces on one surface meet at an edge no kernel can place)
+  const idx = new Map(bands.map((b, i) => [b.label, i]));
+  const parent = bands.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  for (let t = 0; t < out.length; t++) {
+    const i = idx.get(out[t]);
+    if (i === undefined) continue;
+    for (const e of adjacency.get(t) ?? []) {
+      const j = idx.get(out[e.neighbor]);
+      if (j === undefined || j === i || bands[i].screw !== bands[j].screw) continue;
+      if (Math.abs(bands[i].params.radius - bands[j].params.radius) <= tol) parent[find(i)] = find(j);
+    }
+  }
+  const sets = new Map();
+  bands.forEach((_, i) => (sets.get(find(i)) ?? sets.set(find(i), []).get(find(i))).push(i));
+  const merged = [];
+  const gone = new Set();
+  for (const members of sets.values()) {
+    // an old label first (the studio's group), else the first; the radius weighted by the members' triangles
+    const head = members.find((i) => !result.fresh.includes(bands[i].label)) ?? members[0];
+    const label = bands[head].label;
+    for (const i of members) if (i !== head) gone.add(bands[i].label);
+    merged.push({ label, params: { ...bands[head].params, radius: members.reduce((acc, i) => acc + bands[i].params.radius, 0) / members.length } });
+  }
+  if (gone.size) {
+    const to = new Map();
+    for (const members of sets.values()) {
+      const head = members.find((i) => !result.fresh.includes(bands[i].label)) ?? members[0];
+      for (const i of members) to.set(bands[i].label, bands[head].label);
+    }
+    for (let t = 0; t < out.length; t++) if (gone.has(out[t])) out[t] = to.get(out[t]);
+    result.fresh = result.fresh.filter((l) => !gone.has(l));
+  }
+  return merged;
 }
 
 /**

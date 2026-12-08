@@ -56,6 +56,8 @@ if (KNIT) {
     const fit = fitRegionAs(type, tris, facets);
     if (fit.params) surfaces.set(g, [type, fit.params]); else surfaces.delete(g);
   }
+  // thread roots and crests: exact cylinders on the thread's axis (helicalMerge's bands)
+  for (const b of r.bands ?? []) surfaces.set(b.label, ['cylinder', b.params]);
   const oc = await loadOcct();
   const t1 = performance.now();
   const { solid, report } = knitSolid(oc, { positions, labels: r.owner, surfaces }, { freeform: true, deadline: Number(process.env.DEADLINE ?? 150), onProgress: (p) => process.env.PROGRESS && console.error(JSON.stringify(p)) });

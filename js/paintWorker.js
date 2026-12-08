@@ -16,7 +16,8 @@
  *                                        the edges are scored) in place of a wall function
  *   {op: 'typer', url, features, n}      the group typer's probabilities and threshold
  *   {op: 'freeformMerge', owner, only}   freeformMerge.js, then helical.js's helicalMerge, on a copy of the owners:
- *                                        {owner, freeform (group ids), fresh (new labels to create), threads}
+ *                                        {owner, freeform (group ids), fresh (new labels to create), threads,
+ *                                        bands ([{label, params}]: thread roots and crests, exact cylinders)}
  *   {op: 'typeGroups', groups: [{id, tris: Int32Array, type, freeform}], typerUrl}   auto-paint's last stage, each
  *                                        new group's export type and fit: [{id, type, typedBy, typer, fit}]
  * Replies: {id, result} or {id, error}; a long job also sends {id, progress} as it goes. A fill's result is paintWith's, its region an Int32Array and without
@@ -83,7 +84,8 @@ const ops = {
     // thread flanks (helical.js): each flank one group, left untyped for the export's helicoid; `fresh` are labels
     // past every group's id, for the page to create
     const hel = helicalMerge(owner, facets, adjacency, { only: new Set(only) });
-    return { owner: hel.owner, freeform: [...freeform, ...hel.helical], fresh: hel.fresh, threads: hel.faces.length };
+    // bands: a thread's root and crest, exact cylinders on its axis ({label, params}), for the studio to keep as fitted
+    return { owner: hel.owner, freeform: [...freeform, ...hel.helical], fresh: hel.fresh, threads: hel.faces.length, bands: hel.bands ?? [] };
   },
 
   /**
