@@ -70,6 +70,7 @@ class MeshConv(nn.Module):
         if agg not in self.AGG:
             raise ValueError(f"agg must be one of {self.AGG}")
         self.edge_dim, self.agg = edge_dim, agg
+        self.folded = None                  # fold(): export-time constants for max_messages
         din = 2 * width + edge_dim
         self.msg = mlp([din, width, width])
         self.norm = nn.LayerNorm(width)
@@ -79,8 +80,38 @@ class MeshConv(nn.Module):
             self.score = mlp([din, width // 2, self.HEADS])
 
     def forward(self, h: torch.Tensor, nbr: torch.Tensor, emask: torch.Tensor, eattr: torch.Tensor):
-        agg, _ = self.aggregate(h, nbr, emask, eattr)
+        agg = self.max_messages(h, nbr, emask, eattr) if self.agg == "max" else self.aggregate(h, nbr, emask, eattr)[0]
         return self.norm(h + torch.relu(agg))
+
+    def max_messages(self, h: torch.Tensor, nbr: torch.Tensor, emask: torch.Tensor, eattr: torch.Tensor):
+        """aggregate()'s max path without building z per edge. msg's first layer is linear in
+        z = [h_i, h_j - h_i, e]: W z + b = (A - B) h_i + B h_j + C e + b. So A - B and B multiply each
+        facet once and the neighbours' B h_j are gathered, instead of multiplying all three edges'
+        z: a third of that layer's work, the same outputs to rounding, the same weights."""
+        b, n, w = h.shape
+        own_w, bias, B, C = self.folded if self.folded is not None else self.split_first(w)
+        own = nn.functional.linear(h, own_w, bias)                       # (B, N, W)
+        nb = nn.functional.linear(h, B)                                  # (B, N, W)
+        width = own.shape[-1]
+        idx = nbr.reshape(b, n * 3, 1).expand(b, n * 3, width)
+        e = eattr.unsqueeze(-1) if eattr.dim() == 3 else eattr          # (B, N, 3, E)
+        pre = own.unsqueeze(2) + torch.gather(nb, 1, idx).reshape(b, n, 3, width) + nn.functional.linear(e, C)
+        m = self.msg[1:](pre)                                            # LayerNorm, ReLU, Linear
+        agg = m.masked_fill(emask.unsqueeze(-1) == 0, NEG).max(dim=2).values
+        return agg.masked_fill(emask.sum(-1, keepdim=True) == 0, 0.0)
+
+    def split_first(self, w: int):
+        """msg's first layer as (A - B, bias, B, C) for max_messages."""
+        first = self.msg[0]
+        A, B, C = first.weight[:, :w], first.weight[:, w:2 * w], first.weight[:, 2 * w:]
+        return A - B, first.bias, B, C
+
+    def fold(self):
+        """Freeze split_first's matrices as plain tensors, so an ONNX export stores them as constants
+        (a quantizer can then see them) instead of slicing the weight on every run. Not in state_dict;
+        for export and inference only, after training."""
+        with torch.no_grad():
+            self.folded = tuple(t.detach().clone() for t in self.split_first((self.msg[0].in_features - self.edge_dim) // 2))
 
     def aggregate(self, h: torch.Tensor, nbr: torch.Tensor, emask: torch.Tensor, eattr: torch.Tensor):
         """The combined message per facet, before the residual, and the message input z =
@@ -263,6 +294,8 @@ def export_onnx(model: nn.Module, path: str, n_facets: int = 512,
     """
     model.eval()
     model.emit_aux = False          # training-only heads never reach the browser
+    for conv in getattr(model, "convs", ()):
+        conv.fold()                 # the per-facet matrices as constants (MeshConv.max_messages)
     has_surface = getattr(model, "surface", False)
     gnn = getattr(model, "gnn_layers", 0)
     edge_dim = model.convs[0].edge_dim if gnn else 1
