@@ -1060,12 +1060,26 @@ function goesRound(kept, trisOf, cen) {
   return sectors.size >= 6 && n >= 2 * HELIX.MIN_TRIS;
 }
 
+/** Whether triangles go round a screw's axis: their centroids in all twelve sectors of a turn. */
+function wholeTurn(tris, s, cen) {
+  const [e1, e2] = frame(s.axis);
+  const sectors = new Set();
+  for (const t of tris) {
+    const r = sub(cen(t), s.point);
+    sectors.add(Math.floor((Math.atan2(dot(r, e2), dot(r, e1)) + Math.PI) / TAU * 12));
+  }
+  return sectors.size === 12;
+}
+
 /**
  * Thread flanks as faces of their own, for the export: each group in `eligible` (the groups with no surface) that lies
  * on a thread's flank (90% of its triangles marked by flankMarks) is fitted with the thread's other flank groups
  * (fitThread), every corner within GROW of its helicoid: helicalMerge grows a flank by triangles that near it, and a
  * flank it made is judged here whole as it made it (at BAR, a printed screw's flank with one grown triangle 1.2 um
- * off was refused, and went out as a free B-spline the kernel found invalid). Returns Map label -> {params
+ * off was refused, and went out as a free B-spline the kernel found invalid). Only a group that goes round the axis
+ * (wholeTurn) takes that allowance: a free B-spline cannot hold one, and a piece it can hold is left to it. On the
+ * Multiboard tile, four strips of a flank with one vertex 5 to 6 um off took their helicoids at GROW, and the
+ * kernel refused them, where free B-splines had made the export analytic. Returns Map label -> {params
  * ('bspline'), info}.
  */
 export function helicalGroups(facets, owner, eligible, { bar = HELIX.GROW } = {}) {
@@ -1087,8 +1101,17 @@ export function helicalGroups(facets, owner, eligible, { bar = HELIX.GROW } = {}
       if (k >= 0.9 * tris.length) labels.push(g);
     }
     if (!labels.length) continue;
-    // a group is a flank whole or not at all: one the fit trimmed is not
-    const kept = fitThread(labels.map((g) => indexed(trisOf.get(g), facets.positions)), screw, { scale: diag, bar }).filter((k) => !k.keep);
+    // a group is a flank whole or not at all: one the fit trimmed is not. One off BAR (within bar) is a helicoid only
+    // when it goes round the axis by itself; else it goes, and the thread is fitted again without it
+    let kept = [];
+    for (let round = 0; round < 3 && labels.length; round++) {
+      kept = fitThread(labels.map((g) => indexed(trisOf.get(g), facets.positions)), screw, { scale: diag, bar }).filter((k) => !k.keep);
+      const loose = new Set(kept.filter((k) => !(k.info.dev <= HELIX.BAR * diag) && !wholeTurn(trisOf.get(labels[k.i]), k.info, cen)).map((k) => k.i));
+      if (ENV.HELIX_TRACE && loose.size) console.error(JSON.stringify(['knit flank piece off BAR', [...loose].map((i) => labels[i])]));
+      if (!loose.size) break;
+      for (let i = labels.length - 1; i >= 0; i--) if (loose.has(i)) labels.splice(i, 1);
+      kept = [];
+    }
     if (!goesRound(kept, (k) => trisOf.get(labels[k.i]), cen)) continue;
     for (const k of kept) { out.set(labels[k.i], { params: k.params, info: k.info }); done.add(labels[k.i]); }
   }
