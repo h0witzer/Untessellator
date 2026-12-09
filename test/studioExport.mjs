@@ -171,7 +171,9 @@ for (const file of FILES) {
   const typeCount = {};
   let retyped = 0;
   for (const [id, tris] of byGroup) {
-    if (freeform.has(id)) { typeCount.freeform = (typeCount.freeform ?? 0) + 1; continue; }
+    // a thread's band or wall keeps its exact surface even where the freeform merge took its group, as the studio
+    // does (studio.js runAutoPaint sets a band's type after typing)
+    if (freeform.has(id) && !bands.has(id)) { typeCount.freeform = (typeCount.freeform ?? 0) + 1; continue; }
     const typed = typeFinalGroup(tris, facets, types.get(id));
     if (typed.changed) retyped++;
     const type = bands.has(id) ? bands.get(id)[0] : typed.type;
