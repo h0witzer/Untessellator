@@ -785,7 +785,10 @@ export function findThreads(facets, owner, may = () => true) {
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < P.length; i += 3) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], P[i + k]); hi[k] = Math.max(hi[k], P[i + k]); }
   const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
-  const cen = (t) => [C[t * 3], C[t * 3 + 1], C[t * 3 + 2]];
+  // about the part's centre: the searches bound an axis's point to a diagonal of the origin, and a part far from it
+  // (the knit gets it where the file put it, a printed screw at x = 214 mm) had none of its threads found there
+  const c0 = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
+  const cen = (t) => [C[t * 3] - c0[0], C[t * 3 + 1] - c0[1], C[t * 3 + 2] - c0[2]];
   const nrm = (t) => [Nr[t * 3], Nr[t * 3 + 1], Nr[t * 3 + 2]];
 
   // 1. directions a thread may run along: the part's axes, the normals of its largest flat groups (a thread is
@@ -841,6 +844,7 @@ export function findThreads(facets, owner, may = () => true) {
   }
   if (ENV.HELIX_DEBUG) console.error('ransac secs', (Date.now() - tA) / 1000);
   if (ENV.HELIX_DEBUG) console.error('directions', axesDirs.length, '\nscrews', JSON.stringify(screws.map((a) => [a.point.map((v) => +v.toFixed(3)), +(a.pitch * TAU).toFixed(4), +a.radius.toFixed(3)])));
+  for (const sc of screws) sc.point = add(sc.point, c0);
   screws.sort((x, y) => y.support - x.support);   // the strongest threads claim their triangles first
   return { screws, diag };
 }
