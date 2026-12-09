@@ -53,6 +53,10 @@ export const HELIX = {
   VOTE_TOL: 0.003,       // RANSAC: a triangle's own pitch within this x its distance from the axis
   PITCH_TOL: 0.25,       // a triangle is on the screw when its own pitch is within this share of the face's
   MIN_AXIAL: 0.08,       // ... and its normal has at least this component along the axis
+  COARSE: 4,             // a coarse mesh's flank triangle, by its corners (flankMarks): its own pitch within this factor
+                         // of the screw's. Measured on printed-thread meshes of 26 segments a turn: flank triangles
+                         // 0.45 to 1.65 of it, a thread's end cap 0 (two corners on one helix, the third anywhere, line
+                         // up trivially); 1/4 is the middle of that gap
   RMS_ANGLE: 0.08,       // a group's screw fit: rms of n . v / |v| (about 4.6 degrees: facets are chords)
   UNIQUE: 8,             // second eigenvalue over the first: a single motion, not a family (plane, cylinder)
   AXIS_DEG: 2,           // screws that are one: axes within this angle,
@@ -773,6 +777,106 @@ function threadsAlong(a, rowsOf, cen, Ar, diag, rand) {
 }
 
 /**
+ * The threads about axes of direction a, found from the mesh's edges rather than its normals. A coarse mesh (a
+ * thread of twenty-odd segments a turn, as OpenSCAD and many printing libraries make them) has its corners on the
+ * thread's helices but its facets' normals several degrees off the helicoid, far outside threadsAlong's window. Its
+ * edges along the crest and root are chords of a helix, though: a chord's direction at its midpoint is tangent to the
+ * screw's field up to a factor on the pitch, a x (m - d) + p a with p scaled by D / (2 tan(D / 2)) for a chord
+ * spanning D radians. So two such edges fix (p, d) linearly, and a chord's own pitch is exact given the axis:
+ * its rise over the angle it spans. The thread is the sample whose own pitches the most edge length agrees with, to
+ * VOTE_TOL x radius as in threadsAlong; refitted on its inliers, with the pitch their length-weighted median.
+ * edges: [mx, my, mz, ex, ey, ez, length] (midpoint and unit direction), of groups that are not flat.
+ * Returns screws {axis, point, pitch, radius, support}.
+ */
+function threadsAlongEdges(a, edges, diag, rand) {
+  const [e1, e2] = frame(a);
+  // in the frame (e1, e2, a): midpoint (m1, m2), direction (x, y, z), length; z the rise
+  let rows = [];
+  for (const q of edges) {
+    const m = [q[0], q[1], q[2]], e = [q[3], q[4], q[5]];
+    const z = dot(e, a);
+    if (!(Math.abs(z) > 1e-3) || Math.abs(z) > 0.95) continue;    // a helix's chords neither flat nor along the axis
+    rows.push([dot(m, e1), dot(m, e2), dot(e, e1), dot(e, e2), z, q[6]]);
+  }
+  // a chord's own pitch about the axis through (c1, c2), and its radius: NaN when it is not square to the radius
+  const own = (q, c1, c2) => {
+    const w1 = q[0] - c1, w2 = q[1] - c2, rho = Math.hypot(w1, w2);
+    const hx = q[2], hy = q[3], hl = Math.hypot(hx, hy);
+    if (!(rho > 0) || !(hl > 0)) return [NaN, rho];
+    const turn = (hx * -w2 + hy * w1) / (hl * rho);              // the chord's horizontal part along a x w
+    if (Math.abs(turn) < 0.995) return [NaN, rho];                // a chord of a helix is square to its midpoint's radius
+    const D = 2 * Math.atan2(q[5] * hl / 2, rho);                 // the angle it spans
+    return [Math.sign(turn) * q[5] * q[4] / D, rho];
+  };
+  const solveTwo = (A, B) => {
+    // ey h + ez c1 = ez m1 ; -ex h + ez c2 = ez m2, for both edges: least squares on four equations
+    const M = [], b = [];
+    for (const q of [A, B]) { M.push([q[3], q[4], 0]); b.push(q[4] * q[0]); M.push([-q[2], 0, q[4]]); b.push(q[4] * q[1]); }
+    const AtA = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], Atb = [0, 0, 0];
+    for (let r = 0; r < M.length; r++) for (let i = 0; i < 3; i++) { Atb[i] += M[r][i] * b[r]; for (let j = 0; j < 3; j++) AtA[i][j] += M[r][i] * M[r][j]; }
+    return solve(AtA, Atb);
+  };
+  const found = [];
+  let misses = 0;
+  for (let k = 0; k < HELIX.MAX_THREADS && rows.length >= 2 * HELIX.MIN_TRIS && misses < HELIX.MISSES; k++) {
+    const probe = rows.length > 3000 ? Array.from({ length: 3000 }, () => rows[Math.floor(rand() * rows.length)]) : rows;
+    const holds = (h, c1, c2, lo, hi, tol) => (q) => {
+      const [g, r] = own(q, c1, c2);
+      return r >= lo && r <= hi && Math.abs(g - h) <= tol * r;
+    };
+    let best = null, bestW = 0;
+    for (let it = 0; it < HELIX.RANSAC; it++) {
+      const A = rows[Math.floor(rand() * rows.length)], B = rows[Math.floor(rand() * rows.length)];
+      if (A === B) continue;
+      const m = solveTwo(A, B);
+      if (!m || !m.every(Number.isFinite) || Math.hypot(m[1], m[2]) > diag) continue;
+      const [ga, ra] = own(A, m[1], m[2]), [gb, rb] = own(B, m[1], m[2]);
+      if (!Number.isFinite(ga) || !Number.isFinite(gb)) continue;
+      const r0 = Math.max(ra, rb), h = (ga * A[5] + gb * B[5]) / (A[5] + B[5]);
+      if (!(Math.abs(h) >= HELIX.MIN_PITCH * r0 && Math.abs(h) <= HELIX.MAX_PITCH * r0)) continue;
+      if (!(Math.min(ra, rb) >= (1 - 3 * HELIX.VOTE_BAND) * r0)) continue;
+      const lo = Math.min(ra, rb) * (1 - HELIX.VOTE_BAND), hi = r0 * (1 + HELIX.VOTE_BAND);
+      const ok = holds(h, m[1], m[2], lo, hi, HELIX.VOTE_TOL);
+      let w = 0;
+      for (const q of probe) if (ok(q)) w += q[5];
+      if (w > bestW) { bestW = w; best = [h, m[1], m[2], lo, hi]; }
+    }
+    if (!best) break;
+    // refit on the inliers: the axis from the linear equations, the pitch the length-weighted median of own pitches
+    for (const tol of [2 * HELIX.VOTE_TOL, HELIX.VOTE_TOL]) {
+      const I = rows.filter(holds(best[0], best[1], best[2], best[3], best[4], tol));
+      if (I.length < 3) break;
+      const AtA = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], Atb = [0, 0, 0];
+      for (const q of I) for (const [row, b] of [[[q[3], q[4], 0], q[4] * q[0]], [[-q[2], 0, q[4]], q[4] * q[1]]]) {
+        for (let i = 0; i < 3; i++) { Atb[i] += q[5] * row[i] * b; for (let j = 0; j < 3; j++) AtA[i][j] += q[5] * row[i] * row[j]; }
+      }
+      const m = solve(AtA, Atb);
+      if (!m || !m.every(Number.isFinite)) break;
+      const gs = I.map((q) => [own(q, m[1], m[2])[0], q[5]]).filter(([g]) => Number.isFinite(g)).sort((x, y) => x[0] - y[0]);
+      if (!gs.length) break;
+      let acc = 0, half = gs.reduce((s2, [, l]) => s2 + l, 0) / 2, h = gs[0][0];
+      for (const [g, l] of gs) { acc += l; if (acc >= half) { h = g; break; } }
+      best = [h, m[1], m[2], best[3], best[4]];
+    }
+    const ok = holds(best[0], best[1], best[2], best[3], best[4], HELIX.VOTE_TOL);
+    const I = rows.filter(ok);
+    if (I.length < 2 * HELIX.MIN_TRIS) { misses++; continue; }
+    rows = rows.filter((q) => !ok(q));
+    const point = add(mul(e1, best[1]), mul(e2, best[2]));
+    let rs = 0, ws = 0;
+    for (const q of I) { rs += q[5] * Math.hypot(q[0] - best[1], q[1] - best[2]); ws += q[5]; }
+    const radius = rs / ws;
+    const sectors = new Set(I.map((q) => Math.floor((Math.atan2(q[1] - best[2], q[0] - best[1]) + Math.PI) / TAU * 12)));
+    if (!(Math.abs(best[0]) >= HELIX.MIN_PITCH * radius) || !(Math.abs(best[0]) <= HELIX.MAX_PITCH * radius)
+        || !(radius > 1e-4 * diag) || sectors.size < 6) { misses++; continue; }
+    misses = 0;
+    if (ENV.HELIX_TRACE) console.error(JSON.stringify(['edge thread', a.map((v) => +v.toFixed(3)), I.length, point.map((v) => +v.toFixed(3)), +(best[0] * TAU).toFixed(4), +radius.toFixed(3)]));
+    found.push({ axis: a, point, pitch: best[0], radius, support: I.length, rms: 0, unique: Infinity });
+  }
+  return found;
+}
+
+/**
  * The threads of a painted part: screws {axis, point, pitch, radius, support}, strongest first. Directions a thread may
  * run along are the part's axes, the normals of its largest flat groups and the axes of its cylinder-like groups;
  * along each, threadsAlong's RANSAC over the flank-like triangles of the groups that are not flat.
@@ -842,6 +946,28 @@ export function findThreads(facets, owner, may = () => true) {
   for (const a of axesDirs) for (const s of threadsAlong(a, rowsOf, cen, Ar, diag, rand)) {
     if (!screws.some((b) => sameScrew(b, s, diag))) screws.push(s);
   }
+  // and from the edges, for a mesh too coarse for its normals (threadsAlongEdges): each edge once, of curved groups
+  const edges = [], seen = new Set();
+  const key = (o) => `${P[o]},${P[o + 1]},${P[o + 2]}`;
+  for (let t = 0; t < count; t++) {
+    if (!may(t) || facets.degenerate?.[t] || out[t] < 0 || flat.has(out[t])) continue;
+    for (let k = 0; k < 3; k++) {
+      const o = t * 9 + k * 3, o2 = t * 9 + ((k + 1) % 3) * 3, ka = key(o), kb = key(o2);
+      const id = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const d = [P[o2] - P[o], P[o2 + 1] - P[o + 1], P[o2 + 2] - P[o + 2]], l = len(d);
+      if (!(l > 0)) continue;
+      edges.push([(P[o] + P[o2]) / 2 - c0[0], (P[o + 1] + P[o2 + 1]) / 2 - c0[1], (P[o + 2] + P[o2 + 2]) / 2 - c0[2], d[0] / l, d[1] / l, d[2] / l, l]);
+    }
+  }
+  // kept beside a normal-found screw it matches: on a coarse mesh that one is off (its axis a tenth of a millimetre on
+  // an M6), and the fit (fitThread, to BAR) takes the screw whose flanks are on it; on a fine one, the first takes all
+  const byEdges = [];
+  for (const a of axesDirs) for (const s of threadsAlongEdges(a, edges, diag, rand)) {
+    if (!byEdges.some((b) => sameScrew(b, s, diag))) byEdges.push(s);
+  }
+  screws.push(...byEdges);
   if (ENV.HELIX_DEBUG) console.error('ransac secs', (Date.now() - tA) / 1000);
   if (ENV.HELIX_DEBUG) console.error('directions', axesDirs.length, '\nscrews', JSON.stringify(screws.map((a) => [a.point.map((v) => +v.toFixed(3)), +(a.pitch * TAU).toFixed(4), +a.radius.toFixed(3)])));
   for (const sc of screws) sc.point = add(sc.point, c0);
@@ -862,16 +988,42 @@ function partOf(facets) {
   };
 }
 
-/** The triangles a screw's flanks may hold: near its axis, their own pitch its pitch. */
+/**
+ * The triangles a screw's flanks may hold: near its axis, and either their own pitch its pitch, or their corners on
+ * one profile line. The second is for a coarse mesh, whose normals are degrees off the helicoid while its corners are
+ * on it: unscrewed into the profile plane (radius, rise less pitch x angle), a flank triangle's corners lie on its
+ * profile line, at more than one radius (a band's lie at one, SAME); a wall's or a cone's are scattered. A triangle
+ * with two corners on one helix lines up whatever its third, so its own pitch must still be the screw's within COARSE.
+ */
 function flankMarks(facets, screw, ok) {
-  const { cen, nrm } = partOf.cache?.get(facets) ?? partOf(facets);
+  const { cen, nrm, diag } = partOf.cache?.get(facets) ?? partOf(facets);
+  const P = facets.positions;
   const cand = new Uint8Array(facets.count);
+  const [e1, e2] = frame(screw.axis);
+  const R = [0, 0, 0], Z = [0, 0, 0];
+  const onLine = (t) => {
+    let th0 = 0;
+    for (let k = 0; k < 3; k++) {
+      const o = t * 9 + k * 3, w = sub([P[o], P[o + 1], P[o + 2]], screw.point), z = dot(w, screw.axis);
+      const th = Math.atan2(dot(w, e2), dot(w, e1));
+      if (k === 0) th0 = th;
+      R[k] = Math.hypot(dot(w, e1), dot(w, e2));
+      Z[k] = z - screw.pitch * (th0 + wrapPi(th - th0));
+    }
+    if (!(Math.max(...R) - Math.min(...R) > HELIX.SAME * diag)) return false;
+    // the third corner's distance from the line through the two farthest apart
+    let best = -1, ia = 0, ib = 1;
+    for (const [i, j] of [[0, 1], [0, 2], [1, 2]]) { const d = Math.hypot(R[i] - R[j], Z[i] - Z[j]); if (d > best) { best = d; ia = i; ib = j; } }
+    const ic = 3 - ia - ib, dr = R[ib] - R[ia], dz = Z[ib] - Z[ia];
+    return Math.abs(dr * (Z[ic] - Z[ia]) - dz * (R[ic] - R[ia])) / best <= HELIX.BAR * diag;
+  };
   for (let t = 0; t < facets.count; t++) {
     if (!ok(t) || facets.degenerate?.[t]) continue;
     const x = cen(t), r = len(cross(screw.axis, sub(x, screw.point)));
     if (Math.abs(r - screw.radius) > HELIX.RADIAL * screw.radius) continue;
     const h = ownPitch(screw, x, nrm(t));
     if (Math.abs(h - screw.pitch) <= HELIX.PITCH_TOL * Math.abs(screw.pitch)) cand[t] = 1;
+    else if (h / screw.pitch >= 1 / HELIX.COARSE && h / screw.pitch <= HELIX.COARSE && onLine(t)) cand[t] = 1;
   }
   return cand;
 }
