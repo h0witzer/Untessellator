@@ -1198,8 +1198,50 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
     if (params) face.params = params;
   }
   result.bands = threadBands(result, out, adjacency, P, diag, () => nextId++);
+  threadScraps(result, out, adjacency, P, diag);
   result.walls = wallStrips(result, out, adjacency, P, diag, () => nextId++);
   return result;
+}
+
+/**
+ * Groups too small to judge (under MIN_TRIS) that touch a flank or a band and lie on it join it: every corner on the
+ * flank's helicoid within GROW (as a flank grows), or at the band's radius within SAME. Smallest first, and again
+ * while any joins (a scrap may touch the band only through another). A printed thread's
+ * crest band, 0.01 mm wide, ends at each end of the screw in a fan of slivers the paint left as
+ * groups of one triangle; each would be a face of its own no surface fits, and the export fell to facets.
+ */
+function threadScraps(result, out, adjacency, P, diag) {
+  const byLabel = new Map(result.faces.map((f) => [f.label, f]));
+  const bands = new Map((result.bands ?? []).map((b) => [b.label, b.params]));
+  const trisOf = new Map();
+  for (let t = 0; t < out.length; t++) if (out[t] >= 0) (trisOf.get(out[t]) ?? trisOf.set(out[t], []).get(out[t])).push(t);
+  const offBand = (c, tris) => {
+    let worst = 0;
+    for (const t of tris) for (let k = 0; k < 3; k++) {
+      const o = t * 9 + k * 3, r = sub([P[o], P[o + 1], P[o + 2]], c.axisPoint);
+      worst = Math.max(worst, Math.abs(len(sub(r, mul(c.axis, dot(r, c.axis)))) - c.radius));
+    }
+    return worst;
+  };
+  for (let joined = true; joined;) {
+    joined = false;
+    for (const [g, tris] of [...trisOf].sort((x, y) => x[1].length - y[1].length)) {
+      if (!trisOf.has(g) || tris.length >= HELIX.MIN_TRIS || byLabel.has(g) || bands.has(g)) continue;
+      const touching = new Set();
+      for (const t of tris) for (const e of adjacency.get(t) ?? []) { const h = out[e.neighbor]; if (h !== g && (byLabel.has(h) || bands.has(h))) touching.add(h); }
+      let best = -1, bestDev = Infinity;
+      for (const h of touching) {
+        const dev = byLabel.has(h) ? onFace(byLabel.get(h), tris, P) / HELIX.GROW : offBand(bands.get(h), tris) / HELIX.SAME;
+        if (dev <= diag && dev < bestDev) { best = h; bestDev = dev; }
+      }
+      if (best < 0) continue;
+      for (const t of tris) out[t] = best;
+      if (byLabel.has(best)) byLabel.get(best).tris.push(...tris);
+      trisOf.get(best)?.push(...tris);
+      trisOf.delete(g);
+      joined = true;
+    }
+  }
 }
 
 /**
