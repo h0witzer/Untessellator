@@ -23,6 +23,10 @@
  *               by the chord's sag: an open edge takes any vertex of its own loop within ZIP_REL x its length
  *               (sag / chord is about an eighth of the angle the chord turns: 0.1 covers chords of 45 degrees).
  *               Only open loops are zipped, so a closed mesh's thin triangles are never touched
+ *   slivers     a closed piece that hangs on the rest by edges of three or more triangles, and that encloses no
+ *               volume (its thickness, twice its volume over its area, under WELD x the diagonal, as a needle's
+ *               altitude), goes: a printed wing nut's 4-triangle shell 0.03 mm across, on one edge of the nut, left
+ *               that edge non-manifold and the part no solid
  *   holes       a boundary loop that is still open after zipping is capped by a fan from its centroid (the cap
  *               triangles carry src -1: they are not in the input, and the painter decides what they are)
  *   winding     js/bodies.js: consistent per shell, then every body's outer shell outward and every void (a shell
@@ -39,7 +43,7 @@ export function repairMesh(positions, opts = {}) {
   const cfg = { ...REPAIR, walls: 'auto', caps: true, ...opts };
   const nIn = Math.floor(positions.length / 9);
   const report = { triangles_in: nIn, welded: 0, collapsed: 0, dup_same: 0, dup_walls: 0, needles: 0, zipped: 0,
-    holes_capped: 0, walls_kept: 0, cap_triangles: 0, holes_left: 0, flipped: 0, nonmanifold_edges: 0 };
+    slivers: 0, holes_capped: 0, walls_kept: 0, cap_triangles: 0, holes_left: 0, flipped: 0, nonmanifold_edges: 0 };
 
   // ── weld: grid hash, merging into the first vertex within tol (neighbouring cells searched) ──
   let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
@@ -192,6 +196,51 @@ export function repairMesh(positions, opts = {}) {
       report.zipped += pts.length;
     });
     T = T2; src = src2;
+  }
+
+  // ── slivers: closed pieces of no volume on a non-manifold edge ──
+  {
+    const own = new Map();                       // edge key -> its triangles
+    const ek = (u, v) => Math.min(u, v) * V.length + Math.max(u, v);
+    T.forEach((tri, i) => { for (let k = 0; k < 3; k++) { const e = ek(tri[k], tri[(k + 1) % 3]); (own.get(e) ?? own.set(e, []).get(e)).push(i); } });
+    if ([...own.values()].some((l) => l.length > 2)) {
+      // pieces: triangles joined across edges of exactly two
+      const piece = new Int32Array(T.length).fill(-1);
+      const pieces = [];
+      for (let s0 = 0; s0 < T.length; s0++) {
+        if (piece[s0] >= 0) continue;
+        const ts = [s0], st = [s0];
+        piece[s0] = pieces.length;
+        while (st.length) {
+          const t = st.pop(), tri = T[t];
+          for (let k = 0; k < 3; k++) {
+            const l = own.get(ek(tri[k], tri[(k + 1) % 3]));
+            if (l.length !== 2) continue;
+            for (const o of l) if (piece[o] < 0) { piece[o] = pieces.length; ts.push(o); st.push(o); }
+          }
+        }
+        pieces.push(ts);
+      }
+      const drop = new Uint8Array(T.length);
+      for (const ts of pieces) {
+        if (2 * ts.length >= T.length) continue;    // never the part itself
+        let hangs = false, closed = true;
+        const inside = new Map();               // edge -> this piece's triangles on it
+        for (const t of ts) for (let k = 0; k < 3; k++) { const e = ek(T[t][k], T[t][(k + 1) % 3]); inside.set(e, (inside.get(e) ?? 0) + 1); }
+        for (const [e, n] of inside) { if (n !== 2) closed = false; if (own.get(e).length > 2) hangs = true; }
+        if (!hangs || !closed) continue;
+        let vol = 0, area = 0;
+        for (const t of ts) {
+          const [a, b, c] = T[t].map((v) => V[v]);
+          vol += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6;
+          area += crossN(sub(b, a), sub(c, a)) / 2;
+        }
+        if (!(2 * Math.abs(vol) / area <= tol)) continue;
+        for (const t of ts) drop[t] = 1;
+        report.slivers++;
+      }
+      if (report.slivers) { T = T.filter((_, i) => !drop[i]); src = src.filter((_, i) => !drop[i]); }
+    }
   }
 
   // ── cap the holes left ──
