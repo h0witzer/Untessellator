@@ -1061,9 +1061,12 @@ function goesRound(kept, trisOf, cen) {
 /**
  * Thread flanks as faces of their own, for the export: each group in `eligible` (the groups with no surface) that lies
  * on a thread's flank (90% of its triangles marked by flankMarks) is fitted with the thread's other flank groups
- * (fitThread). Returns Map label -> {params ('bspline'), info}.
+ * (fitThread), every corner within GROW of its helicoid: helicalMerge grows a flank by triangles that near it, and a
+ * flank it made is judged here whole as it made it (at BAR, a printed screw's flank with one grown triangle 1.2 um
+ * off was refused, and went out as a free B-spline the kernel found invalid). Returns Map label -> {params
+ * ('bspline'), info}.
  */
-export function helicalGroups(facets, owner, eligible, { bar = HELIX.BAR } = {}) {
+export function helicalGroups(facets, owner, eligible, { bar = HELIX.GROW } = {}) {
   const out = new Map();
   if (!eligible.size) return out;
   const { screws, diag } = findThreads(facets, owner);
