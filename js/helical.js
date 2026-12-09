@@ -801,7 +801,7 @@ function threadsAlong(a, rowsOf, cen, Ar, diag, rand) {
  * its rise over the angle it spans. The thread is the sample whose own pitches the most edge length agrees with, to
  * VOTE_TOL x radius as in threadsAlong; refitted on its inliers, with the pitch their length-weighted median.
  * edges: [mx, my, mz, ex, ey, ez, length] (midpoint and unit direction), of groups that are not flat.
- * Returns screws {axis, point, pitch, radius, support}.
+ * Returns screws {axis, point, pitch, radius, support, coarse}.
  */
 function threadsAlongEdges(a, edges, diag, rand) {
   const [e1, e2] = frame(a);
@@ -886,7 +886,7 @@ function threadsAlongEdges(a, edges, diag, rand) {
         || !(radius > 1e-4 * diag) || sectors.size < 6) { misses++; continue; }
     misses = 0;
     if (ENV.HELIX_TRACE) console.error(JSON.stringify(['edge thread', a.map((v) => +v.toFixed(3)), I.length, point.map((v) => +v.toFixed(3)), +(best[0] * TAU).toFixed(4), +radius.toFixed(3)]));
-    found.push({ axis: a, point, pitch: best[0], radius, support: I.length, rms: 0, unique: Infinity });
+    found.push({ axis: a, point, pitch: best[0], radius, support: I.length, rms: 0, unique: Infinity, coarse: true });
   }
   return found;
 }
@@ -1009,6 +1009,8 @@ function partOf(facets) {
  * on it: unscrewed into the profile plane (radius, rise less pitch x angle), a flank triangle's corners lie on its
  * profile line, at more than one radius (a band's lie at one, SAME); a wall's or a cone's are scattered. A triangle
  * with two corners on one helix lines up whatever its third, so its own pitch must still be the screw's within COARSE.
+ * Only for a screw found from its edges (coarse): on a fine mesh the first test holds every flank triangle, and the
+ * second took a cone's triangles about a spurious screw of the tile's centre hole, whose fit then broke two flanks.
  */
 function flankMarks(facets, screw, ok) {
   const { cen, nrm, diag } = partOf.cache?.get(facets) ?? partOf(facets);
@@ -1038,7 +1040,7 @@ function flankMarks(facets, screw, ok) {
     if (Math.abs(r - screw.radius) > HELIX.RADIAL * screw.radius) continue;
     const h = ownPitch(screw, x, nrm(t));
     if (Math.abs(h - screw.pitch) <= HELIX.PITCH_TOL * Math.abs(screw.pitch)) cand[t] = 1;
-    else if (h / screw.pitch >= 1 / HELIX.COARSE && h / screw.pitch <= HELIX.COARSE && onLine(t)) cand[t] = 1;
+    else if (screw.coarse && h / screw.pitch >= 1 / HELIX.COARSE && h / screw.pitch <= HELIX.COARSE && onLine(t)) cand[t] = 1;
   }
   return cand;
 }
