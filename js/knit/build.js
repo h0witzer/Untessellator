@@ -21,7 +21,12 @@ import { kernelError } from './occt.js';
 
 const bump = (info, k, n = 1) => { info[k] = (info[k] ?? 0) + n; };
 // BUILD.PROF = {}: ms per build stage, summed over every build (profiling only)
-const tick = (k, t) => { if (BUILD.PROF) BUILD.PROF[k] = (BUILD.PROF[k] ?? 0) + performance.now() - t; return performance.now(); };
+const TRACE = typeof process !== 'undefined' && !!process.env?.KNIT_TRACE;   // node only: each stage as it ends, to stderr
+const tick = (k, t) => {
+  if (BUILD.PROF) BUILD.PROF[k] = (BUILD.PROF[k] ?? 0) + performance.now() - t;
+  if (TRACE) console.error(`[knit] ${k} ${Math.round(performance.now() - t)} ms`);
+  return performance.now();
+};
 
 function pnt(oc, p) { return new oc.gp_Pnt_3(p[0], p[1], p[2]); }
 function dir(oc, v) { return new oc.gp_Dir_4(v[0], v[1], v[2]); }
@@ -564,14 +569,23 @@ export function buildTopo(oc, mesh, surfaces, { facetLabels = null, only = null,
         if (arc) { clean = arc; bump(info, 'edges_ssi'); }
         // an exact line or circle where the two surfaces meet in one: CAD tools treat analytic edges
         // as the intersections they are (fillets, face deletion); a spline through them is only close
-        const ex = fl.exact && ss.length === 2 ? exactCurve(closed ? [...clean, clean[0]] : clean, EXACT_EDGE_TOL * scaleLen) : null;
+        let ex = fl.exact && ss.length === 2 ? exactCurve(closed ? [...clean, clean[0]] : clean, EXACT_EDGE_TOL * scaleLen) : null;
+        // a B-spline side meets nothing in a circle we can trust: three points fit one exactly, and a cone's edge on
+        // a thread flank bulged 40% off it (a helicoid's only exact curves here are its helices and ruling lines)
+        if (ex?.circle && ss.some(([k]) => k === 'bspline')) ex = null;
         mk = ex ? exactEdge(oc, ex, closed ? [...clean, clean[0]] : clean, closed, v0, v1) : null;
         if (mk && mk.IsDone()) bump(info, ex.line ? 'edges_line' : 'edges_circle');
         else { pc = { pts: clean, closed }; mk = chainEdge(oc, clean, closed, v0, v1, pc); }
       }
-      if (!mk.IsDone()) { bump(info, 'edge_failed'); continue; }
+      if (TRACE && process.env.KNIT_FACES?.split(',').map(Number).some((g) => g === a || g === b)) {
+        const L = (q) => q.reduce((acc, x, i) => (i ? acc + norm(sub(x, q[i - 1])) : 0), 0);
+        const used = pc?.pts ?? pts;
+        console.error('[knit] edge', a, b, ss.map((x) => x[0]).join('/'), 'mesh', path.length, +L(path.map((i) => V[i])).toFixed(4), 'built', used.length, +L(used).toFixed(4), 'ends', JSON.stringify([used[0], used[used.length - 1]].map((q) => q.map((v) => +v.toFixed(3)))), cut ? 'cut' : straight ? 'straight' : pc ? 'chain' : 'exact', 'closed', closed);
+      }
+      if (!mk.IsDone()) { bump(info, 'edge_failed'); if (TRACE) console.error('[knit] edge_failed', a, b, ss.map((x) => x[0]).join('/'), 'n', path.length, 'closed', closed, 'err', mk.Error?.()?.value ?? mk.Error?.(), 'ends', JSON.stringify([pts[0], pts[pts.length - 1]].map((q) => q.map((v) => +v.toFixed(4)))), 'mesh', JSON.stringify([V[path[0]], V[path[path.length - 1]]].map((q) => q.map((v) => +v.toFixed(4)))), 'at', JSON.stringify([...facesAt.get(ck(path[0], bd))]), JSON.stringify([...facesAt.get(ck(path[path.length-1], bd))])); continue; }
       edges.push({ a, b, s: ck(path[0], bd), t: ck(path[path.length - 1], bd), e: mk.Edge(), pc, bound: !!only && b >= 0 && inside(a) !== inside(b) });
     } catch (err) {
+      if (TRACE) console.error('[knit] edge_exception', a, b, String(err?.message ?? err));
       bump(info, 'edge_exception');
     }
   }
@@ -676,6 +690,7 @@ export function buildTopo(oc, mesh, surfaces, { facetLabels = null, only = null,
   tp = tick('faces', tp);
   if (BUILD.PCURVES) addPcurves(oc, builder, edges, faceOf, facets, info, scaleLen);
   tp = tick('pcurves', tp);
+  if (TRACE) console.error('[knit] pcurve counts', JSON.stringify(Object.fromEntries(Object.entries(info).filter(([k]) => /pcurve|spline|edge/.test(k)))));
   BUILD.DUMP?.(oc, shell, mesh);   // the shell as handed to the kernel (test/knit.mjs --dump-kernel)
 
   // ONE repair pass over the analytic faces: ShapeFix_Shape records every replacement in one context and
@@ -1018,7 +1033,12 @@ export function buildPolyhedral(oc, mesh) {
       if (e) pending.delete(t * 2 ** 26 + id);
       else {
         const mk = new oc.BRepBuilderAPI_MakeEdge_2(vert(u, bd), vert(v, bd));
-        if (!mk.IsDone()) { bump(info, 'edge_failed'); continue; }
+        if (TRACE && process.env.KNIT_FACES?.split(',').map(Number).some((g) => g === a || g === b)) {
+        const L = (q) => q.reduce((acc, x, i) => (i ? acc + norm(sub(x, q[i - 1])) : 0), 0);
+        const used = pc?.pts ?? pts;
+        console.error('[knit] edge', a, b, ss.map((x) => x[0]).join('/'), 'mesh', path.length, +L(path.map((i) => V[i])).toFixed(4), 'built', used.length, +L(used).toFixed(4), 'ends', JSON.stringify([used[0], used[used.length - 1]].map((q) => q.map((v) => +v.toFixed(3)))), cut ? 'cut' : straight ? 'straight' : pc ? 'chain' : 'exact', 'closed', closed);
+      }
+      if (!mk.IsDone()) { bump(info, 'edge_failed'); if (TRACE) console.error('[knit] edge_failed', a, b, ss.map((x) => x[0]).join('/'), 'n', path.length, 'closed', closed, 'err', mk.Error?.()?.value ?? mk.Error?.(), 'ends', JSON.stringify([pts[0], pts[pts.length - 1]].map((q) => q.map((v) => +v.toFixed(4)))), 'mesh', JSON.stringify([V[path[0]], V[path[path.length - 1]]].map((q) => q.map((v) => +v.toFixed(4)))), 'at', JSON.stringify([...facesAt.get(ck(path[0], bd))]), JSON.stringify([...facesAt.get(ck(path[path.length-1], bd))])); continue; }
         e = mk.Edge();
         const n = mesh.across(t, u, v);
         if (n >= 0) pending.set(n * 2 ** 26 + id, e.Reversed());   // the partner runs it the other way

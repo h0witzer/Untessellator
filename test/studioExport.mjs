@@ -37,6 +37,7 @@ import { coherentScores, seedOrder, autoPaint } from '../js/autoPaint.js';
 import { annotateEdges, edgeWall } from '../js/edgeWall.js';
 import { fitRegionAs } from '../js/gaussMap.js';
 import { freeformMerge } from '../js/freeformMerge.js';
+import { helicalMerge } from '../js/helical.js';
 import { loadOcct, knitSolid, repairGroups, writeStep, compareExports } from '../js/knit/index.js';
 import { distNormal } from '../js/knit/geometry.js';
 import { findBodies } from '../js/bodies.js';
@@ -155,6 +156,15 @@ for (const file of FILES) {
   }
   const fitOwner = src ? Int32Array.from(owner, (g, t) => (src[t] < 0 ? -1 : g)) : owner;
   const { freeform, inexactShare } = freeformMerge(fitOwner, facets, adjacency);
+  // thread flanks (js/helical.js), as the studio's paint worker does after the merge: each flank one untyped group,
+  // which the export gives its thread's helicoid (knit/index.js addHelical)
+  const hel = helicalMerge(fitOwner, facets, adjacency);
+  if (hel?.faces.length) {
+    for (let t = 0; t < fitOwner.length; t++) if (fitOwner[t] !== hel.owner[t]) { fitOwner[t] = hel.owner[t]; if (owner !== fitOwner && src[t] >= 0) owner[t] = hel.owner[t]; }
+    for (const g of hel.helical) freeform.add(g);
+  }
+  const bands = new Map((hel?.bands ?? []).map(({ label, params }) => [label, ['cylinder', params]]));
+  for (const w of hel?.walls ?? []) if (w.params) bands.set(w.label, ['plane', w.params]);
   const byGroup = new Map();
   for (let t = 0; t < fitOwner.length; t++) if (fitOwner[t] >= 0) (byGroup.get(fitOwner[t]) ?? byGroup.set(fitOwner[t], new Set()).get(fitOwner[t])).add(t);
   const surfaces = new Map();
@@ -164,10 +174,12 @@ for (const file of FILES) {
     if (freeform.has(id)) { typeCount.freeform = (typeCount.freeform ?? 0) + 1; continue; }
     const typed = typeFinalGroup(tris, facets, types.get(id));
     if (typed.changed) retyped++;
-    const type = typed.type;
+    const type = bands.has(id) ? bands.get(id)[0] : typed.type;
     typeCount[type ?? 'none'] = (typeCount[type ?? 'none'] ?? 0) + 1;
     if (!type) continue;
-    const fit = fitRegionAs(type, tris, facets);
+    // a thread's root and crest bands: exact cylinders on its axis, as the studio keeps them (helicalMerge's bands)
+    const band = bands.get(id);
+    const fit = band ? { params: band[1] } : fitRegionAs(type, tris, facets);
     if (!fit.params) continue;
     const p = { ...fit.params };
     for (const k of ['origin', 'axisPoint', 'apex', 'center']) if (p[k]) p[k] = p[k].map((v, a) => v + offset[a]);
@@ -237,7 +249,7 @@ for (const file of FILES) {
       kept: r.moves.filter((m) => m.kept).map(({ move, group, groups, from, to }) => ({ move, group, groups, from, to })) } };
   }
   if (step) writeFileSync(join(OUT, `${name}.step`), step);
-  const row = { file, name, triangles: facets.count, segments, groups: byGroup.size, inexactShare: Math.round(inexactShare * 100) / 100, unpainted: result.free, retyped, typeCount,
+  const row = { file, name, triangles: facets.count, segments, groups: byGroup.size, threadFaces: hel?.faces.length ?? 0, inexactShare: Math.round(inexactShare * 100) / 100, unpainted: result.free, retyped, typeCount,
     paint_secs: Math.round(paintSecs * 10) / 10, knit_secs: Math.round(knitSecs * 10) / 10, ...report, ...repaired };
   writeFileSync(join(OUT, `${name}.json`), JSON.stringify(row, null, 1));
   console.log(JSON.stringify({ ...row, info: undefined }));

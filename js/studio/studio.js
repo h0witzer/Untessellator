@@ -1157,6 +1157,19 @@ async function runAutoPaint() {
     const merged = await painter.freeformMerge(current, store.owner, created);
     if (mesh !== current) throw new Error('another mesh was opened');
     const joined = merged.owner, freeform = new Set(merged.freeform);
+    // thread flanks the merge made groups of their own (js/helical.js): new labels become new untyped groups
+    const made = new Map((merged.fresh ?? []).map((label) => [label, store.create(null).id]));
+    if (made.size) {
+      for (let t = 0; t < joined.length; t++) if (made.has(joined[t])) joined[t] = made.get(joined[t]);
+      for (const [label, id] of made) {
+        created.push(id);
+        if (freeform.delete(label)) freeform.add(id);
+      }
+    }
+    // a thread's root and crest bands: exact cylinders on its axis, kept over what typing would fit them
+    const bands = new Map((merged.bands ?? []).map(({ label, params }) => [made.get(label) ?? label, ['cylinder', params]]));
+    // a thread's wall strips joined into one group, and flat pieces split from a group: exact planes
+    for (const { label, params } of merged.walls ?? []) bands.set(made.get(label) ?? label, ['plane', params]);
     for (let t = 0; t < joined.length; t++) if (joined[t] !== store.owner[t]) store.assign(t, joined[t]);
     // Caps the repair added join the group around them (caps.js), whatever the fills made of them.
     for (const [t, id] of capOwners(store.owner, caps, current.model.neighbours)) store.assign(t, id);
@@ -1189,7 +1202,9 @@ async function runAutoPaint() {
         origin.typedBy = r.typedBy;
         if (r.typer) origin.typer = r.typer;
       }
-      refit(r.id, byGroup.get(r.id), r.fit);
+      const band = bands.get(r.id);
+      if (band) group.type = band[0];
+      refit(r.id, byGroup.get(r.id), band ? { params: band[1], relResidual: 0, thread: true } : r.fit);
     }
     store.commit(`Auto-paint ${result.segments} groups`);
     editOpen = false;
@@ -1201,7 +1216,8 @@ async function runAutoPaint() {
     current.autoPaint = { secs: (performance.now() - started) / 1000, groups: byGroup.size, freeform: freeform.size,
                           unpainted: free, stopped: !!result.stopped };
     const ff = freeform.size ? ` (${freeform.size} freeform, joined from ${result.segments})` : '';
-    say(`Auto-paint ${result.stopped ? 'stopped' : 'done'}: ${byGroup.size} new groups${ff}${left}`);
+    const th = merged.threads ? ` · ${merged.threads} thread flank faces found, exported as helicoids` : '';
+    say(`Auto-paint ${result.stopped ? 'stopped' : 'done'}: ${byGroup.size} new groups${ff}${th}${left}`);
   } catch (error) {
     console.error(error);
     if (editOpen) { store.commit('Auto-paint (interrupted)'); editOpen = false; }
@@ -1299,7 +1315,7 @@ function refit(id, tris = null, fitted = null) {
   const result = fitted ?? fitRegionAs(group.type, fitTriangles(tris ?? store.triangles(id), mesh.synthetic), prepared.mesh.facets);
   // the type goes with the params: a stroke can retype the group before its refit
   group.fit = result.params
-    ? { type: group.type, params: result.params, relResidual: result.relResidual }
+    ? { type: group.type, params: result.params, relResidual: result.relResidual, ...(result.thread ? { thread: true } : {}) }
     : { reason: result.reason ?? 'the fit failed' };
 }
 
@@ -2083,7 +2099,8 @@ function exportDoubts({ positions, labels, surfaces, bodies }) {
     const why = [];
     if (r.flags.includes('off its surface')) why.push(`vertices inside it are up to ${size(r.dev)} off its ${type}`);
     if (r.flags.includes('seam gap')) why.push(`its border runs up to ${size(r.seam)} off its ${type}`);
-    if (r.flags.includes('narrow arc')) why.push(`it covers only ${r.arc.toFixed(0)}° of its ${type}, which a cone, cylinder or torus fit about equally`);
+    // a thread's root or crest band has its thread's axis and radius, not a guess from its own narrow arc
+    if (r.flags.includes('narrow arc') && !mesh.store.groups.get(id)?.fit?.thread) why.push(`it covers only ${r.arc.toFixed(0)}° of its ${type}, which a cone, cylinder or torus fit about equally`);
     if (why.length) groups.set(id, why);
   }
   const m = pf.mesh;

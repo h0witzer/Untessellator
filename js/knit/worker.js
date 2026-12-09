@@ -26,7 +26,7 @@
  *               bodies?}}: with several bodies each is repaired alone (knit/index.js repairGroups), bodies a line each.
  */
 
-import { loadOcct, knitSolid, repairGroups, writeStep, brepText, kernelError } from './index.js';
+import { loadOcct, knitSolid, repairGroups, writeStep, brepText, kernelError, addHelical } from './index.js';
 import { previewMesh } from './preview.js';
 import { hasFreeform, tryFacePath, faceAfterKnit } from './facePath.js';
 
@@ -36,12 +36,22 @@ const kernel = loadOcct().then((oc) => { ready = true; return oc; });
 kernel.catch(() => {});                           // a failed warm load is retried, with its status, by the build
 
 self.onmessage = async ({ data }) => {
-  const { positions, labels, surfaces, options = {}, repair = false, bodies = null, names = null, oriented = false, part = 'Part' } = data;
+  const { positions, labels, options = {}, repair = false, bodies = null, names = null, oriented = false, part = 'Part' } = data;
+  let { surfaces } = data;
   try {
     const onStatus = (text) => self.postMessage({ type: 'status', text });
     if (!ready) onStatus('Still loading the geometry kernel (about 50 MB the first time, then cached)…');
     const oc = await kernel.catch(() => loadOcct({ onStatus }));
     const onProgress = (p) => self.postMessage({ type: 'progress', ...p });
+    // thread flanks (js/helical.js): groups with no surface that lie on a thread get its helicoid, before either path
+    // decides what is freeform
+    const given = new Map(surfaces);
+    onStatus('Looking for threads…');
+    const helix = addHelical(positions, labels, given);
+    if (helix.helical_faces) {
+      surfaces = [...given];
+      onStatus(`Found ${helix.helical_threads} thread${helix.helical_threads === 1 ? '' : 's'}: ${helix.helical_faces} flank faces as helicoids`);
+    }
     if (repair) {
       self.postMessage({ type: 'status', text: 'Building the solid to find what fails…' });
       const r = repairGroups(oc, { positions, labels, surfaces: new Map(surfaces), bodies, oriented },
@@ -61,6 +71,7 @@ self.onmessage = async ({ data }) => {
       if (fp.step) {
         const { preview } = fp;
         const buffers = preview ? [preview.positions.buffer, preview.normals.buffer, preview.face.buffer, preview.edges.buffer] : [];
+        fp.report.info = { ...fp.report.info, ...helix };
         self.postMessage({ type: 'done', step: fp.step, report: fp.report, preview }, buffers);
         return;
       }
@@ -96,6 +107,7 @@ self.onmessage = async ({ data }) => {
       if (fa.step) {
         const { preview } = fa;
         const buffers = preview ? [preview.positions.buffer, preview.normals.buffer, preview.face.buffer, preview.edges.buffer] : [];
+        fa.report.info = { ...fa.report.info, ...helix };
         self.postMessage({ type: 'done', step: fa.step, report: fa.report, preview }, buffers);
         return;
       }
@@ -115,6 +127,7 @@ self.onmessage = async ({ data }) => {
       }
     }
     const buffers = preview ? [preview.positions.buffer, preview.normals.buffer, preview.face.buffer, preview.edges.buffer] : [];
+    report.info = { ...report.info, ...helix };
     self.postMessage({ type: 'done', step, report, preview }, buffers);
   } catch (err) {
     // the kernel's exceptions arrive as bare numbers: decoded, the studio can say what went wrong
