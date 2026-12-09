@@ -53,6 +53,7 @@ export const HELIX = {
   VOTE_TOL: 0.003,       // RANSAC: a triangle's own pitch within this x its distance from the axis
   PITCH_TOL: 0.25,       // a triangle is on the screw when its own pitch is within this share of the face's
   MIN_AXIAL: 0.08,       // ... and its normal has at least this component along the axis
+  TRIM: 2 / 3,           // a face off its helicoid keeps its triangles on it when they are this share of it at least
   COARSE: 4,             // a coarse mesh's flank triangle, by its corners (flankMarks): its own pitch within this factor
                          // of the screw's. Measured on printed-thread meshes of 26 segments a turn: flank triangles
                          // 0.45 to 1.65 of it, a thread's end cap 0 (two corners on one helix, the third anywhere, line
@@ -492,11 +493,14 @@ function unscrewNear(V, s, phi) { return unscrew(V, s, rebranch(V, s, phi)); }
 
 /**
  * One thread's faces fitted together and judged: faces [{V, T}] (indexed meshes), the thread's screw s.
- * A face whose vertices are not all within bar x scale is dropped and the rest fitted again (twice at most).
- * Returns [{i (index into faces), params (B-spline), info}] for the faces kept.
+ * A face whose vertices are not all within bar x scale is trimmed to its triangles whose corners all are, when those
+ * are most of it (TRIM: a printed thread's ends, cut off by the generator a few um off its helicoid); else dropped.
+ * The rest are fitted again (three rounds at most).
+ * Returns [{i (index into faces), params (B-spline), info, keep (when trimmed: the face's triangles kept, as
+ * indices into its T)}] for the faces kept.
  */
 export function fitThread(faces, s, { scale, bar = HELIX.BAR } = {}) {
-  let live = faces.map((f, i) => ({ i, V: f.V, phi: unwrapAngles(f.V, f.T, s).phi }));
+  let live = faces.map((f, i) => ({ i, V: f.V, T: f.T, phi: unwrapAngles(f.V, f.T, s).phi, tris: null }));
   const tol = bar * scale;
   for (let round = 0; round < 3 && live.length; round++) {
     let fit = jointRefine(live, s);
@@ -517,12 +521,23 @@ export function fitThread(faces, s, { scale, bar = HELIX.BAR } = {}) {
         const params = helicoidSpline(f.V, one);
         if (!params) return null;
         const { axis, point, pitch } = fit.screw;
-        return { i: f.i, params, info: { kind: 'helicoid', axis, point, pitch, lead: pitch * TAU, dev: fit.devs[k], profile: fit.lines[k], flank: cls ? cls[k] : -1 - k } };
+        return { i: f.i, params, keep: f.tris, info: { kind: 'helicoid', axis, point, pitch, lead: pitch * TAU, dev: fit.devs[k], profile: fit.lines[k], flank: cls ? cls[k] : -1 - k } };
       }).filter(Boolean);
     }
-    // the worst offenders out first: a face far off (3 x the tolerance) is no flank of this thread
-    const far = fit.devs.map((d) => !(d <= 3 * tol));
-    live = live.filter((_, k) => (far.includes(true) ? !far[k] : !bad[k]));
+    // a bad face trimmed to its triangles on the joint fit, when they are most of it
+    const trimmed = live.map((f, k) => {
+      if (!bad[k]) return f;
+      const on = fit.res[k].map((v) => Math.abs(v) <= tol);
+      const keepT = [];
+      f.T.forEach((tri, j) => { if (on[tri[0]] && on[tri[1]] && on[tri[2]]) keepT.push(j); });
+      if (keepT.length < HELIX.MIN_TRIS || keepT.length < HELIX.TRIM * f.T.length) return null;
+      const map = new Map(), V = [], phi = [], T = [];
+      for (const j of keepT) T.push(f.T[j].map((v) => { if (!map.has(v)) { map.set(v, V.length); V.push(f.V[v]); phi.push(fit.phis[k][v]); } return map.get(v); }));
+      return { i: f.i, V, T, phi: Float64Array.from(phi), tris: keepT.map((j) => (f.tris ? f.tris[j] : j)) };
+    });
+    // of the rest, the worst offenders out first: a face far off (3 x the tolerance) is no flank of this thread
+    const far = fit.devs.map((d, k) => trimmed[k] === null && !(d <= 3 * tol));
+    live = trimmed.map((f, k) => f ?? (far.includes(true) && !far[k] ? live[k] : null)).filter(Boolean);
   }
   return [];
 }
@@ -1067,7 +1082,8 @@ export function helicalGroups(facets, owner, eligible, { bar = HELIX.BAR } = {})
       if (k >= 0.9 * tris.length) labels.push(g);
     }
     if (!labels.length) continue;
-    const kept = fitThread(labels.map((g) => indexed(trisOf.get(g), facets.positions)), screw, { scale: diag, bar });
+    // a group is a flank whole or not at all: one the fit trimmed is not
+    const kept = fitThread(labels.map((g) => indexed(trisOf.get(g), facets.positions)), screw, { scale: diag, bar }).filter((k) => !k.keep);
     if (!goesRound(kept, (k) => trisOf.get(labels[k.i]), cen)) continue;
     for (const k of kept) { out.set(labels[k.i], { params: k.params, info: k.info }); done.add(labels[k.i]); }
   }
@@ -1104,6 +1120,7 @@ export function helicalMerge(owner, facets, adjacency, { only = null, bar = HELI
     const cand = flankMarks(facets, screw, (t) => !taken[t] && may(t));
     const comps = components(cand, adjacency, count).filter((c) => c.length >= HELIX.MIN_TRIS);
     const kept = fitThread(comps.map((c) => indexed(c, P)), screw, { scale: diag, bar });
+    for (const k of kept) if (k.keep) comps[k.i] = k.keep.map((j) => comps[k.i][j]);
     if (!goesRound(kept, (k) => comps[k.i], cen)) kept.length = 0;
     // grown into what other groups hold of the flank: triangles next to a face with every corner on its helicoid
     // (the paint mixed flank with root into groups no surface fits: the Multiboard tile's small thread)
