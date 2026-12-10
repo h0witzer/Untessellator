@@ -210,6 +210,8 @@ Then open an issue saying what you're picking up.
 | [pcg32](https://github.com/wjakob/pcg32), built into QuadriFlow | bundled | Apache-2.0 | QuadriFlow's random numbers |
 | [Boost](https://www.boost.org/) headers, built into QuadriFlow | 1.83.0 | Boost Software License 1.0 | QuadriFlow's max-flow |
 | [Eigen](https://eigen.tuxfamily.org/), built into QuadriFlow | 3.3.9 | MPL-2.0 (built with `EIGEN_MPL2_ONLY`) | QuadriFlow's linear algebra |
+| [spade](https://github.com/Stoeoef/spade), built into our checker (`js/knit/brep/`) | 2.15.1 | MIT OR Apache-2.0 | Triangulating each face for the export's checks and its preview |
+| [serde](https://serde.rs/) and serde_json, built into our checker | 1.0 | MIT OR Apache-2.0 | Reading the solids the checker judges |
 
 The browser loads the libraries from jsDelivr and unpkg. The Node harnesses use `onnxruntime-node`
 and `opencascade.js` from `npm install`. `tools/quadriflow/build.sh` builds `js/vendor/quadriflow/`
@@ -220,4 +222,5 @@ from the upstream sources; its NOTICE file carries every license text and says w
 MIT; see [LICENSE](LICENSE). The file loader (`js/stlLoader.js`) still carries code from
 stlTexturizer, so its copyright notice stays in LICENSE alongside ours. The two LGPL components
 above keep their own licenses, as do QuadriFlow and the libraries built into it
-([js/vendor/quadriflow/NOTICE](js/vendor/quadriflow/NOTICE)).
+([js/vendor/quadriflow/NOTICE](js/vendor/quadriflow/NOTICE)) and the crates built into our checker
+([js/knit/brep/NOTICE](js/knit/brep/NOTICE)).

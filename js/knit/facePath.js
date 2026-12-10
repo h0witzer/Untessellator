@@ -2,7 +2,8 @@
  * knit/facePath.js — the export's first try for a part with freeform groups: the face path (js/subd/faceExport.js:
  * one trimmed face per painted group, the analytic groups on their own surfaces, the rest fitted B-splines; the STEP
  * written there), judged by the knitter's bar for its own builds (build.js grade: closed, valid, no face off the mesh,
- * within 1% of the mesh's volume), the kernel only reading the file back to judge and tessellate it. The volume: the
+ * within 1% of the mesh's volume), the kernel only reading the file back to judge and tessellate it (judge 'brep': our
+ * own checker, knit/brep.js, judges and tessellates the solids as built, nothing read back). The volume: the
  * mesh's plus what lies between its chords and the faces' surfaces (faceSolid's bulgeVolume), since true surfaces
  * are off a coarse mesh by its sagitta (00000606_012's own CAD is 1.4% off its mesh's volume); what is left is what a
  * volume check is for, a face inside out or a piece missing. And its surfaces near the mesh all over, not only at
@@ -13,8 +14,9 @@
  * than it did.
  *
  * hasFreeform: whether the payload has a group the knitter would fit a B-spline to (no surface, more than
- * FREEFORM_MIN_FACETS triangles). tryFacePath: { step, report, shape } (report as knitSolid's, tier 'analytic',
- * info.path 'faces') or { rejected: why, info } for the knitter's report.
+ * FREEFORM_MIN_FACETS triangles). tryFacePath: { step, report, shape, preview } (report as knitSolid's, tier
+ * 'analytic', info.path 'faces', info.judge 'brep' or 'occt'; shape the kernel's read, null with our checker) or
+ * { rejected: why, info } for the knitter's report.
  */
 import { faceExport } from '../subd/faceExport.js';
 import { readStep } from './occt.js';
@@ -22,6 +24,7 @@ import { KnitMesh } from './mesh.js';
 import { score, subShapes, OFF_MESH } from './build.js';
 import { previewMesh } from './preview.js';
 import { FREEFORM_MIN_FACETS } from './index.js';
+import { brepNow, brepDoc } from './brep.js';
 
 // how near the mesh a surface counts as found (ml surfaceScore's tolerance), as a part of the diagonal
 const CLOSE = 1e-3;
@@ -33,7 +36,7 @@ export function hasFreeform(labels, surfaces) {
   return false;
 }
 
-export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, close = false } = {}) {
+export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, close = false, judge = 'occt' } = {}) {
   // the kernel's verdict names faces (invalid, not tessellated, or off the mesh) and the solid is built again, three
   // times at most and within budgetS (the knitter's time after it is what is left): an analytic face named is fitted
   // freely as one B-spline face of its group, a fitted one is cut where its normals turn most (faceSolidSplit)
@@ -41,7 +44,7 @@ export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, cl
   let last = null;
   for (let round = 0; round < 4; round++) {
     const surfaces = free.size ? new Map([...payload.surfaces].filter(([g]) => !free.has(g))) : payload.surfaces;
-    const r = attempt(oc, { ...payload, surfaces }, part, split, close);
+    const r = attempt(oc, { ...payload, surfaces }, part, split, close, judge);
     const info = r.info ?? r.report.info;
     rounds.push(`${r.step ? 'taken' : r.rejected} [freed ${free.size}, cut ${split.length}, splits ${info.splits?.length ?? 0}]`);
     info.kernel_rounds = round;
@@ -70,7 +73,7 @@ export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, cl
  * surfaces they failed on. Returns tryFacePath's result for the first that passes, else the last rejection;
  * info.after_knit records what the knitter made and info.after_knit_how which try was taken.
  */
-export function faceAfterKnit(oc, payload, knitReport, { part = 'Part', budgetS = Infinity, triedAsPainted = false } = {}) {
+export function faceAfterKnit(oc, payload, knitReport, { part = 'Part', budgetS = Infinity, triedAsPainted = false, judge = 'occt' } = {}) {
   const demoted = knitReport?.faces?.demoted;
   const was = { tier: knitReport?.tier ?? 'none', facetArea: knitReport?.facetArea ?? null };
   const tries = [];
@@ -85,7 +88,7 @@ export function faceAfterKnit(oc, payload, knitReport, { part = 'Part', budgetS 
   for (const [how, surfaces] of tries) {
     const left = budgetS - (performance.now() - t0) / 1000;
     if (left <= 0) { why.push(`${how}: out of time`); break; }
-    const r = tryFacePath(oc, { ...payload, surfaces }, { part, budgetS: left, close: true });
+    const r = tryFacePath(oc, { ...payload, surfaces }, { part, budgetS: left, close: true, judge });
     const info = r.info ?? r.report?.info;
     if (info) { info.after_knit = was; info.after_knit_how = how; }
     if (r.step) return r;
@@ -95,12 +98,14 @@ export function faceAfterKnit(oc, payload, knitReport, { part = 'Part', budgetS 
   return { ...last, rejected: why.join('; ') || 'nothing to try' };
 }
 
-function attempt(oc, { positions, labels, surfaces, bodies = null, names = null, oriented = false }, part, split, close = false) {
+function attempt(oc, { positions, labels, surfaces, bodies = null, names = null, oriented = false }, part, split, close = false, judge = 'occt') {
   const t0 = performance.now();
   let fx;
   try { fx = faceExport({ positions, labels, surfaces, bodies }, { part, split, names }); } catch (err) { return { rejected: `threw: ${String(err?.message ?? err).slice(0, 160)}`, info: {} }; }
   const info = { ...fx.report.info, face_ms: Math.round(performance.now() - t0) };
   if (fx.error) return { rejected: fx.error, info };
+  if (judge === 'brep') return attemptBrep(fx, info, { positions, labels, oriented }, close, t0);
+  info.judge = 'occt';
   let shape = readStep(oc, fx.step);
   if (!shape) return { rejected: 'the kernel could not read it', info };
   // the reader's shape healing can add faces with no wires, each an unbounded plane (00036039_0_solidcraft: 88 faces
@@ -226,6 +231,90 @@ function attempt(oc, { positions, labels, surfaces, bodies = null, names = null,
   const report = { ...fx.report, closed: true, valid: true, vol_err: volErr, free_edges: sc.free_edges ?? 0,
     secs: Math.round((performance.now() - t0) / 100) / 10, info };
   return { step: fx.step, report, shape, preview };
+}
+
+/**
+ * attempt's judging with our own judge (knit/brep.js, rust/brep) in place of reading the STEP into the kernel: the
+ * same bar (closed, valid, every face tessellated, within 1% of the mesh's volume plus the bulge, the preview on the
+ * mesh and the mesh on the preview, and after a knit as close as a found surface), the faces named by their written
+ * order (faceKeys): nothing is read back, so nothing is split or added.
+ */
+function attemptBrep(fx, info, { positions, labels, oriented }, close, t0) {
+  const brep = brepNow();
+  if (!brep) return { rejected: 'the checker is not loaded', info };
+  const mesh = new KnitMesh(positions, labels, { oriented });
+  const { report: jr, preview } = brep.judge(brepDoc(fx.solids, mesh.diag), { deflection: 1e-3, mesh: true });
+  info.judge = 'brep';
+  info.check_ms = Math.round(performance.now() - t0) - info.face_ms;
+  info.judge_ms = Math.round(jr.ms ?? 0);
+  info.tolerance_ratio = Math.max(0, ...(jr.solids ?? []).map((s) => s.tolerance_ratio ?? 0));
+  info.problems = jr.counts;
+  if (jr.error) return { rejected: `the checker could not read it: ${String(jr.error).slice(0, 120)}`, info };
+  if (jr.stopped) return { rejected: `the checker stopped (${jr.stopped})`, info };
+  const vm = mesh.volume();
+  const volErr = jr.volume && vm ? Math.abs(Math.abs(jr.volume) - (Math.abs(vm) + info.bulge_volume)) / Math.abs(vm) : null;
+  info.vol_err_mesh = vm ? Math.abs(Math.abs(jr.volume) - Math.abs(vm)) / Math.abs(vm) : null;
+  info.vol_err_surfaces = volErr;
+  const base = [];
+  (jr.solids ?? []).reduce((n, s) => { base.push(n); return n + s.faces; }, 0);
+  const keyed = (idx) => idx.map((i) => fx.faceKeys[i]).filter(Boolean);
+  const named = (pairs) => keyed(pairs.map(([sI, f]) => base[sI] + f));
+  if (!jr.closed) return { rejected: 'not closed', info, bad: named(jr.bad_faces ?? []) };
+  if (!jr.valid) return { rejected: 'not valid', info, bad: named(jr.bad_faces ?? []) };
+  if (!jr.tessellated) return { rejected: `${jr.untessellated.length} faces the kernel could not tessellate`, info, bad: named(jr.untessellated.map(([sI, f]) => [sI, f])) };
+  if (!(volErr !== null && volErr < 0.01)) return { rejected: `volume ${((volErr ?? 1) * 100).toFixed(2)}% off`, info };
+  // the preview on the mesh (in place of score's few points per face): the faces with points past OFF_MESH named
+  const pp = preview.positions, wArea = new Float64Array(pp.length / 3);
+  for (let o = 0; o < pp.length; o += 9) {
+    const e1 = [pp[o + 3] - pp[o], pp[o + 4] - pp[o + 1], pp[o + 5] - pp[o + 2]], e2 = [pp[o + 6] - pp[o], pp[o + 7] - pp[o + 1], pp[o + 8] - pp[o + 2]];
+    wArea[o / 3] = wArea[o / 3 + 1] = wArea[o / 3 + 2] = Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]) / 6;
+  }
+  const fwd = strays(pp, positions, mesh.diag, null, false, wArea, true);
+  info.preview_far = fwd.far; info.preview_beyond = fwd.beyond; info.preview_close = fwd.near / (fwd.totalNear || 1);
+  if (fwd.beyond > 0 || fwd.far > 0.01 * (pp.length / 3)) {
+    const faces = new Set((fwd.beyondAt.length ? fwd.beyondAt : fwd.farAt).map((i) => preview.face[Math.floor(i / 3)]));
+    const bad = keyed([...faces]);
+    info.off_analytic = bad.filter((k) => k.analytic).length; info.off_fitted = bad.length - info.off_analytic;
+    info.off_faces = bad.map((k) => `${k.analytic ? 'analytic' : 'fitted'} ${k.label}: ${k.tris.length} tris`);
+    return { rejected: `off the mesh (${fwd.beyond} points past 1%, ${fwd.far} past 0.5% of its size)`, info, bad };
+  }
+  const nT = positions.length / 9, cen = new Float64Array(nT * 3), area = new Float64Array(nT);
+  for (let t = 0; t < nT; t++) {
+    const o = t * 9, e1 = [0, 1, 2].map((k) => positions[o + 3 + k] - positions[o + k]), e2 = [0, 1, 2].map((k) => positions[o + 6 + k] - positions[o + k]);
+    area[t] = Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]) / 2;
+    for (let k = 0; k < 3; k++) cen[t * 3 + k] = (positions[o + k] + positions[o + 3 + k] + positions[o + 6 + k]) / 3;
+  }
+  const back = strays(cen, preview.positions, mesh.diag, area, close, area, true);
+  info.mesh_far = back.far / (back.total || 1); info.mesh_beyond = back.beyond / (back.total || 1); info.mesh_close = back.near / (back.total || 1);
+  if (back.beyond > 0 || back.far > 0.01 * back.total) {
+    const owner = new Int32Array(nT).fill(-1);
+    fx.faceKeys.forEach((k, i) => { for (const t of k?.g ?? []) owner[t] = i; });
+    const namedFaces = new Set();
+    for (const t of back.beyondAt.length ? back.beyondAt : back.farAt) if (owner[t] >= 0) namedFaces.add(owner[t]);
+    const bad = [...namedFaces].map((i) => fx.faceKeys[i]);
+    info.uncovered_faces = bad.map((k) => `${k.analytic ? 'analytic' : 'fitted'} ${k.label}`);
+    return { rejected: `the mesh off the solid (${((100 * back.beyond) / back.total).toFixed(2)}% of its area past 1%, ${((100 * back.far) / back.total).toFixed(2)}% past 0.5% of its size)`, info, bad };
+  }
+  if (close && info.mesh_close > 0.01 && info.preview_close <= 0.01) {
+    // a mesh point past CLOSE from the preview is measured again to the surface of the face it is nearest
+    const tol = CLOSE * mesh.diag;
+    let past = back.near;
+    for (const [i] of back.flagged) past -= area[i];
+    const byFace = new Map();
+    for (const [i, t] of back.flagged) { const f = preview.face[t]; (byFace.get(f) ?? byFace.set(f, []).get(f)).push(i); }
+    for (const [f, idx] of byFace) {
+      const pts = new Float64Array(idx.length * 3);
+      idx.forEach((i, k) => { pts[k * 3] = cen[i * 3]; pts[k * 3 + 1] = cen[i * 3 + 1]; pts[k * 3 + 2] = cen[i * 3 + 2]; });
+      const d = brep.distances(f, pts);
+      idx.forEach((i, k) => { if (!(d && d[k] <= tol)) past += area[i]; });
+    }
+    info.mesh_close_preview = info.mesh_close;
+    info.mesh_close = past / (back.total || 1);
+  }
+  if (close && (info.preview_close > 0.01 || info.mesh_close > 0.01)) return { rejected: `not close enough to replace facets (${(100 * info.preview_close).toFixed(1)}% of its points and ${(100 * info.mesh_close).toFixed(1)}% of the mesh's area past ${CLOSE * 100}% of its size)`, info };
+  const report = { ...fx.report, closed: true, valid: true, vol_err: volErr, free_edges: 0,
+    secs: Math.round((performance.now() - t0) / 100) / 10, info };
+  return { step: fx.step, report, shape: null, preview };
 }
 
 /**

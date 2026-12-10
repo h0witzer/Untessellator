@@ -1,0 +1,25 @@
+[package]
+name = "brep"
+description = "Untessellator's own B-rep checks and tessellation: the face path's solids judged and drawn without a geometry kernel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "brepcheck"
+path = "src/bin/brepcheck.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# constrained Delaunay triangulation in a face's parameters (MIT OR Apache-2.0)
+spade = "2.15"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
