@@ -29,8 +29,10 @@ SolidCraft's rule 2 forbids reading GPL, LGPL or AGPL code. This repo contains o
 
 Everything else is our own MIT code, apart from `js/vendor/quadriflow/`: QuadriFlow compiled to
 WebAssembly, with LEMON, pcg32, Boost and Eigen built in. None of those are GPL or LGPL; their
-licenses (BSD-3-Clause, Boost, Apache-2.0, MPL-2.0) are in its NOTICE file. Some of our own code is
-written against OpenCASCADE's API:
+licenses (BSD-3-Clause, Boost, Apache-2.0, MPL-2.0) are in its NOTICE file. Our checker,
+`js/knit/brep/brep.wasm` (built from `rust/brep`), has spade, serde and their dependencies compiled in,
+all MIT, Apache-2.0 or zlib; its NOTICE lists them. Some of our own code is written against
+OpenCASCADE's API:
 
 - `js/knit/build.js` and `js/knit/occt.js` call OCCT directly.
 - `js/knit/repair.js` drives them.
@@ -171,6 +173,11 @@ types and merges on them, and each change it keeps becomes an undo step the user
       One example would be a host where JavaScript is too slow.
     - "Why not Rust, with solidcore?" is answered, with numbers and what would change the answer, in
       [docs/rust-and-solidcore.md](docs/rust-and-solidcore.md).
+    - `rust/brep` is our own Rust, written new rather than ported: the checker that judges and
+      tessellates the face path's solids in place of reading them back into OCCT, the first step of
+      taking OCCT out of the page (the tests keep OCCT to judge it by). The measured reason: on 347 lab
+      parts the face path takes 296 with it and 290 with OCCT, and judging takes about a third of the
+      time. Its wasm is committed, as `ssi`'s is; rebuild it after changing the crate.
 11. **`vendor/form-studio-ui/` is never edited.** Where the page needs different behavior, build
     it in `js/studio/` from the kit's exports.
 

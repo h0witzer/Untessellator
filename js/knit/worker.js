@@ -5,7 +5,7 @@
  * next worker when a mesh opens and after each build, so Export rarely waits for the 50 MB kernel.
  *
  * A part with freeform groups (painted groups with no surface) goes the face path first (knit/facePath.js: one
- * trimmed face per group, the STEP written without the kernel, which only reads it back to judge and tessellate it),
+ * trimmed face per group, the STEP written without the kernel, judged and tessellated by our own checker, knit/brep.js),
  * and to the knitter when that is not closed, valid and of the mesh's volume (options.facePath false: the knitter
  * only); report.info.path is 'faces' when it was taken, report.info.face_path why not when it was not. A knitted
  * solid with facets in it (or no solid) then gets the face path once more, with the groups the knitter could build

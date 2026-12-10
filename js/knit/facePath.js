@@ -2,8 +2,9 @@
  * knit/facePath.js — the export's first try for a part with freeform groups: the face path (js/subd/faceExport.js:
  * one trimmed face per painted group, the analytic groups on their own surfaces, the rest fitted B-splines; the STEP
  * written there), judged by the knitter's bar for its own builds (build.js grade: closed, valid, no face off the mesh,
- * within 1% of the mesh's volume), the kernel only reading the file back to judge and tessellate it (judge 'brep': our
- * own checker, knit/brep.js, judges and tessellates the solids as built, nothing read back). The volume: the
+ * within 1% of the mesh's volume), judged and tessellated by our own checker (knit/brep.js, rust/brep) on the solids as
+ * built, nothing read back (judge 'occt': the kernel reads the file back to judge and tessellate it, as it did before;
+ * also when the checker did not load, and in the lab's comparisons of the two). The volume: the
  * mesh's plus what lies between its chords and the faces' surfaces (faceSolid's bulgeVolume), since true surfaces
  * are off a coarse mesh by its sagitta (00000606_012's own CAD is 1.4% off its mesh's volume); what is left is what a
  * volume check is for, a face inside out or a piece missing. And its surfaces near the mesh all over, not only at
@@ -36,7 +37,7 @@ export function hasFreeform(labels, surfaces) {
   return false;
 }
 
-export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, close = false, judge = 'occt' } = {}) {
+export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, close = false, judge = brepNow() ? 'brep' : 'occt' } = {}) {
   // the kernel's verdict names faces (invalid, not tessellated, or off the mesh) and the solid is built again, three
   // times at most and within budgetS (the knitter's time after it is what is left): an analytic face named is fitted
   // freely as one B-spline face of its group, a fitted one is cut where its normals turn most (faceSolidSplit)
@@ -73,7 +74,7 @@ export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, cl
  * surfaces they failed on. Returns tryFacePath's result for the first that passes, else the last rejection;
  * info.after_knit records what the knitter made and info.after_knit_how which try was taken.
  */
-export function faceAfterKnit(oc, payload, knitReport, { part = 'Part', budgetS = Infinity, triedAsPainted = false, judge = 'occt' } = {}) {
+export function faceAfterKnit(oc, payload, knitReport, { part = 'Part', budgetS = Infinity, triedAsPainted = false, judge = brepNow() ? 'brep' : 'occt' } = {}) {
   const demoted = knitReport?.faces?.demoted;
   const was = { tier: knitReport?.tier ?? 'none', facetArea: knitReport?.facetArea ?? null };
   const tries = [];

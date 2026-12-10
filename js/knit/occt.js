@@ -8,6 +8,7 @@
  */
 
 import { loadSsi } from './ssi.js';
+import { loadBrep } from './brep.js';
 
 export const OCCT_VERSION = '2.0.0-beta.b5ff984';
 const CDN = `https://unpkg.com/opencascade.js@${OCCT_VERSION}/dist/`;
@@ -20,8 +21,9 @@ let loading = null;
 export function loadOcct({ onStatus } = {}) {
   if (!loading) {
     loading = (async () => {
-      // ssi (exact edges, knit/ssi.js) loads beside the kernel; without it the knitter builds its edges as before
-      await loadSsi().catch(() => null);
+      // ssi (exact edges, knit/ssi.js) and our checker (the face path's judge, knit/brep.js) load beside the kernel;
+      // without ssi the knitter builds its edges as before, without the checker the kernel judges the face path
+      await Promise.all([loadSsi().catch(() => null), loadBrep().catch(() => null)]);
       if (isNode) {
         const { default: init } = await import('opencascade.js/dist/node.js');
         return init();
