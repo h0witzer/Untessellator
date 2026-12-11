@@ -52,6 +52,10 @@ const EDGE_MODEL = 'models/edge-boundary.onnx';
  * Since 2026-10-04 the refiner is runs/r3mp: six MeshConv layers, so it takes the patch graph. Clean
  * single fills with the cut 87/81/82/54 -> 89/83/86/55%; on the 300 Onshape exports surfaces found once
  * 84.8 -> 85.4% (docs/ml-experiment-scope.md, experiment 3).
+ * Since 2026-12-10 the boundary model is edge6 and the refiner r5: trained on the 2,000 training parts with the most
+ * smooth face boundaries x 4 meshers plus checked Plasticity and SolidCraft meshes, each mesher family weighted
+ * equally. Clean fills with the kd3 seed model, old -> new: SolidCraft 76.0 -> 79.4, OCCT 94.2 -> 94.9, Plasticity
+ * 78.5 -> 79.9, game 59.9 -> 61.3, NURBS 82.1 -> 83.9, uniform Onshape 86.3 -> 86.2; every other set up.
  */
 const EDGE_MODEL_V2 = 'models/edge-boundary-v2.onnx';
 const REFINER = 'models/fill-refiner.onnx';
@@ -97,6 +101,8 @@ const FREEFORM_CREASE = 30;
 // held-out auto-paint area clean 85.6/84.7/86.6/72.3% against 81.8/82.5/85.4/70.3% for v6feat
 // (test/autoSeed.mjs --refine --crf, 40 odd ABC parts). `features: 'v6'` makes paintTool build the
 // extended inputs; v6feat was the best of 13 models before it.
+// Since 2026-12-10 the file holds kd3: the same network distilled from a 512-wide, 12-layer model and pruned back to
+// v7gnn's size (runs/kd3_pruned), validation IoU 0.859 -> 0.888 at the same cost.
 const MODELS = [
   { url: 'models/seedfill-v7gnn.onnx', label: 'v7 (message passing)', features: 'v6' },
   { url: 'models/seedfill-v6feat.onnx', label: 'v6 (crease + seed fits)', features: 'v6' },
