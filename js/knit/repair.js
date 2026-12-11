@@ -142,7 +142,7 @@ export function buildRepaired(oc, mesh, surfaces, { fitCandidates = null, maxBui
     try {
       const work = mesh.withLabels(labels);
       const r = buildTopo(oc, work, prepare ? prepare(labels, surfs) : surfs);
-      const checked = score(oc, r.shape, work);
+      const checked = score(oc, r.shape, work, { bulge: r.bulge });
       if (checked.round_trip) bump(log, 'round_trip_faces', checked.round_trip);   // faces a STEP round trip lost (build.js score)
       const probs = patchProblems(oc, r.shape, r.faceOf, labels, r.ratios, checked.analyzers, { offFaces: checked.offFaces });
       const { g, sc } = grade(oc, r.shape, work, probs, checked);
@@ -266,7 +266,7 @@ function buildWithFacets(oc, mesh, labels, surfaces, demote) {
   const sf = new Map([...surfaces].filter(([g]) => !demote.has(g)));
   const work = mesh.withLabels(lab);
   const r = buildTopo(oc, work, sf, { facetLabels });
-  const checked = score(oc, r.shape, work);
+  const checked = score(oc, r.shape, work, { bulge: r.bulge });
   const probs = patchProblems(oc, r.shape, r.faceOf, lab, r.ratios, checked.analyzers, { offFaces: checked.offFaces });
   const { g, sc } = grade(oc, r.shape, work, probs, checked);
   return { g, sc, shape: r.shape, probs, base };
@@ -550,7 +550,7 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
     bump(info, 'progressive_builds');
     onProgress?.({ builds: ++builds, ok: false });
     const r = buildTopo(oc, work, sf, { facetLabels, variantOf: variantOf.size ? variantOf : null, topo: topoFor(work, facetLabels, demote), ssiCache });
-    const checked = score(oc, r.shape, work);
+    const checked = score(oc, r.shape, work, { bulge: r.bulge });
     if (checked.round_trip) bump(info, 'round_trip_faces', checked.round_trip);   // faces a STEP round trip lost (build.js score)
     const probs = patchProblems(oc, r.shape, r.faceOf, lab, r.ratios, checked.analyzers, { offFaces: checked.offFaces });
     // B-spline faces off the mesh along their edges (SPLINE.EDGE_TOL) are failing faces, as any face off OFF_MESH is

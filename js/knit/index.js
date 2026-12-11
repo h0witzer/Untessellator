@@ -304,7 +304,7 @@ function knitOne(oc, { positions, labels, surfaces, oriented = false }, { fallba
   // keeps its small faces (they are facets)
   if (tidyUp && sc.solid && sc.closed && sc.valid && out.tier !== 'faceted' && out.tier !== 'none') {
     const t1 = performance.now();
-    sc.solid = tidy(oc, sc.solid, mesh, info, { smallFaces: out.tier === 'analytic' });
+    sc.solid = tidy(oc, sc.solid, mesh, info, { smallFaces: out.tier === 'analytic', bulge: sc.bulge ?? 0 });
     info.tidy_ms = Math.round(performance.now() - t1);
   }
   const report = {

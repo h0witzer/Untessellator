@@ -358,6 +358,13 @@ function basisFuns(i, u, p, U) {
 //   plane along a cylinder's axis     the line where the plane touches it
 //   plane tangent to a cone           the ruling through the apex
 //   parallel cylinders                the line where they touch
+//   tubes of one radius               a cylinder (a tube about its axis) or a torus (about its spine circle) whose
+//                                     centre line touches the other's tangentially: a pipe's straight run into its
+//                                     bend, two bends in one plane; the tube's circle about the touching point
+//
+// Off such a locus an edge between near-tangent surfaces is ill-conditioned: a surface moved by g puts the
+// crossing sqrt(2 g r) away along the contact, so 2 nm on a 0.5 mm elbow moved its edge 1.4 um (the corpus's
+// perfect-input builds, 2026-12-10). On it, the edge moves with the surfaces' parameters, by about g.
 
 const TANGENT_TOL = 1e-7;                 // x scale: tangency the shared-axes step makes exact
 
@@ -453,7 +460,110 @@ export function tangentLocus([k1, p1], [k2, p2], scaleLen) {
     else return null;
     return { line: { o: add(p1.axisPoint, scale(u, s * p1.radius)), d: a } };
   }
+  return tubeContact([k1, p1], [k2, p2], tol);
+}
+
+/**
+ * Two tubes of one radius whose centre lines touch tangentially at a point P: they share the tube's circle about P,
+ * square to the centre line there. A cylinder's centre line is its axis, a torus's its spine circle. Cases: a
+ * cylinder whose axis touches a torus's spine (square to the torus's axis, in its spine plane, the major radius
+ * from its centre), and two tori whose spines lie in one plane and touch (centres R1 + R2 or |R1 - R2| apart).
+ * Tori whose spines touch out of one plane are left out (none in the corpus of 300); coaxial tubes are the
+ * coaxial case. {circle: {c, n, r}} or null.
+ */
+function tubeContact([k1, p1], [k2, p2], tol) {
+  if (k1 === 'torus' && k2 === 'cylinder') [k1, p1, k2, p2] = [k2, p2, k1, p1];
+  if (k1 === 'cylinder' && k2 === 'torus') {
+    const d = unit(p1.axis), a = unit(p2.axis);
+    if (Math.abs(p1.radius - p2.minorRadius) > tol || Math.abs(dot(d, a)) > 1e-9) return null;
+    const foot = add(p1.axisPoint, scale(d, dot(sub(p2.center, p1.axisPoint), d))), w = sub(foot, p2.center);
+    if (Math.abs(dot(w, a)) > tol || Math.abs(norm(w) - p2.majorRadius) > tol) return null;
+    return { circle: { c: foot, n: d, r: p1.radius } };
+  }
+  if (k1 === 'torus' && k2 === 'torus') {
+    const a = unit(p1.axis), w = sub(p2.center, p1.center);
+    if (Math.abs(p1.minorRadius - p2.minorRadius) > tol || Math.abs(Math.abs(dot(a, unit(p2.axis))) - 1) > 1e-9) return null;
+    const v = sub(w, scale(a, dot(w, a))), dd = norm(v);
+    if (Math.abs(dot(w, a)) > tol || !(dd > tol)) return null;
+    let s;
+    if (Math.abs(dd - (p1.majorRadius + p2.majorRadius)) <= tol) s = 1;
+    else if (Math.abs(dd - Math.abs(p1.majorRadius - p2.majorRadius)) <= tol) s = p1.majorRadius > p2.majorRadius ? 1 : -1;
+    else return null;
+    const u = scale(v, 1 / dd);
+    return { circle: { c: add(p1.center, scale(u, s * p1.majorRadius)), n: cross(a, u), r: p1.minorRadius } };
+  }
   return null;
+}
+
+/**
+ * The circle about their common axis where two coaxial surfaces of revolution meet, near x: cylinders, cones and
+ * tori about one line, with planes square to it and spheres centred on it (a plane and a sphere, or two spheres, are
+ * coaxial about the line through the centre(s)). Two such surfaces meet only in circles about the axis, whatever
+ * their profiles, so an edge between them is one: the circle where their profiles cross nearest x, {circle: {c, n, r,
+ * x}} (x the direction of x from the axis), or null.
+ */
+export function revolvedCircle([k1, p1], [k2, p2], x, scaleLen) {
+  if (!ANALYTIC.has(k1) || !ANALYTIC.has(k2) || !p1 || !p2) return null;
+  const tol = TANGENT_TOL * scaleLen;
+  let o = null, d = null;
+  for (const [k, p] of [[k1, p1], [k2, p2]]) {
+    if (k === 'cylinder' || k === 'cone' || k === 'torus') { o = k === 'cylinder' ? p.axisPoint : k === 'cone' ? p.apex : p.center; d = unit(p.axis); break; }
+  }
+  if (!d) {
+    const sph = [[k1, p1], [k2, p2]].filter(([k]) => k === 'sphere').map(([, p]) => p);
+    const pl = [[k1, p1], [k2, p2]].find(([k]) => k === 'plane');
+    if (sph.length === 2) { const w = sub(sph[1].center, sph[0].center); if (!(norm(w) > tol)) return null; o = sph[0].center; d = unit(w); }
+    else if (sph.length === 1 && pl) { o = sph[0].center; d = unit(pl[1].normal); }
+    else return null;
+  }
+  if (!revolvedAbout(k1, p1, o, d, tol) || !revolvedAbout(k2, p2, o, d, tol)) return null;
+  // where the two profiles cross in (rho, z), nearest x: from the surfaces alone, so a vertex x placed a little
+  // off them (fitted surfaces) doesn't carry its error into the edge
+  const alts = (X) => (X?.lines ? X.lines.map((l) => ({ line: l })) : X ? [X] : []);
+  const z = dot(sub(x, o), d), w = sub(sub(x, o), scale(d, z)), rho = norm(w);
+  let best = null, gap = Infinity;
+  for (const a of alts(profileOf(k1, p1, o, d))) {
+    for (const b of alts(profileOf(k2, p2, o, d))) {
+      for (const f of profileCrossings(a, b)) {
+        const g = Math.hypot(f[0] - rho, f[1] - z);
+        if (f[0] > tol && g < gap) { best = f; gap = g; }
+      }
+    }
+  }
+  if (!best || !(rho > 0)) return null;
+  return { circle: { c: add(o, scale(d, best[1])), n: d, r: best[0], x: scale(w, 1 / rho) } };
+}
+
+/** The points where two profile curves ({line: [p, u]} or {circle: [c, r]}) cross in (rho, z); none where they
+ * only touch or miss (a tangent pair's edge is its contact locus, tangentLocus). */
+function profileCrossings(A, B) {
+  if (A.circle && B.line) [A, B] = [B, A];
+  if (A.line && B.line) {
+    const [p, u] = A.line, [q, v] = B.line, den = u[0] * v[1] - u[1] * v[0];
+    if (Math.abs(den) < 1e-12) return [];
+    const t = ((q[0] - p[0]) * v[1] - (q[1] - p[1]) * v[0]) / den;
+    return [[p[0] + t * u[0], p[1] + t * u[1]]];
+  }
+  if (A.line && B.circle) {
+    const [p, u] = A.line, [c, r] = B.circle, l = Math.hypot(u[0], u[1]), e = [u[0] / l, u[1] / l];
+    const t = (c[0] - p[0]) * e[0] + (c[1] - p[1]) * e[1], f = [p[0] + t * e[0], p[1] + t * e[1]];
+    const h2 = r * r - ((f[0] - c[0]) ** 2 + (f[1] - c[1]) ** 2);
+    if (!(h2 > 0)) return [];
+    const s = Math.sqrt(h2);
+    return [[f[0] - s * e[0], f[1] - s * e[1]], [f[0] + s * e[0], f[1] + s * e[1]]];
+  }
+  const [c1, r1] = A.circle, [c2, r2] = B.circle, dd = Math.hypot(c2[0] - c1[0], c2[1] - c1[1]);
+  if (!(dd > 0) || dd >= r1 + r2 || dd <= Math.abs(r1 - r2)) return [];
+  const u = [(c2[0] - c1[0]) / dd, (c2[1] - c1[1]) / dd], a = (r1 * r1 - r2 * r2 + dd * dd) / (2 * dd), h = Math.sqrt(r1 * r1 - a * a);
+  const m = [c1[0] + a * u[0], c1[1] + a * u[1]];
+  return [[m[0] - h * u[1], m[1] + h * u[0]], [m[0] + h * u[1], m[1] - h * u[0]]];
+}
+
+/** Every point of pts on the curve {line} or {circle} within tol. */
+export function onCurve(ex, pts, tol) {
+  if (ex.line) return pts.every((q) => lineDist(ex.line.o, ex.line.d, q) <= tol);
+  const { c, n, r } = ex.circle;
+  return pts.every((q) => { const w = sub(q, c); return Math.abs(dot(w, n)) <= tol && Math.abs(norm(sub(w, scale(n, dot(w, n)))) - r) <= tol; });
 }
 
 /** x projected onto a locus. */
@@ -464,16 +574,23 @@ export function ontoLocus(L, x) {
   return add(c, scale(w, r / l));
 }
 
-/** The point of a locus nearest x that best lies on the other surfaces `rest` (1D Newton along the locus). */
-export function cornerOnLocus(L, rest, x0, scaleLen) {
+/**
+ * The point of a locus nearest x that best lies on the other surfaces `rest` (1D Newton along the locus), or, given
+ * other loci `crossing`, where it crosses them: a corner on two tangent pairs. There the other pair's surfaces touch
+ * the locus, and their distance grows with the square of the step along it (a corner of an elbow and a coaxial
+ * fillet sat 1e-4 along the elbow's circle, off the fillet's); the crossing of two loci is transversal.
+ */
+export function cornerOnLocus(L, rest, x0, scaleLen, crossing = []) {
   let x = ontoLocus(L, x0);
-  if (!x || !rest.length) return x;
+  if (!x || !(rest.length || crossing.length)) return x;
   const at = (t) => {
     if (L.line) return add(L.line.o, scale(L.line.d, t));
     const { c, n, r } = L.circle, e1 = unit(sub(x0, add(c, scale(n, dot(sub(x0, c), n))))), e2 = cross(n, e1);
     return add(c, add(scale(e1, r * Math.cos(t)), scale(e2, r * Math.sin(t))));
   };
-  const f = (t) => rest.reduce((s, [k, p]) => s + distNormal(k, p, at(t))[0] ** 2, 0);
+  const f = crossing.length
+    ? (t) => { const y = at(t); return crossing.reduce((s, M) => { const q = ontoLocus(M, y); return s + (q ? dot(sub(y, q), sub(y, q)) : 0); }, 0); }
+    : (t) => rest.reduce((s, [k, p]) => s + distNormal(k, p, at(t))[0] ** 2, 0);
   let t = L.line ? dot(sub(x, L.line.o), L.line.d) : 0;
   const h0 = L.line ? 1e-6 * scaleLen : 1e-6;
   for (let it = 0; it < 50; it++) {

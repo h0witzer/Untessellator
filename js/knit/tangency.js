@@ -31,6 +31,12 @@
  *   coaxial pairs        cylinder, cone, torus, sphere and planes square to the axis, about one shared line:
  *                        their profiles in (rho, z) tangent (a line at distance r from a circle's centre, two
  *                        circles r1 + r2 or |r1 - r2| apart)
+ *   cylinder - torus     a pipe's straight run into its bend: the axis square to the torus's, in its spine plane, the
+ *                        major radius from its centre; the radius the torus's minor radius
+ *
+ * Not two tori whose spines touch in one plane (two bends of one pipe): their builder locus is kept (an exact pair's
+ * edge goes on it), but a solve making them so found no pair the corpus needed, and posed them from fits 23 to 111
+ * degrees from parallel on real meshers (00191936_0, 00000130_005: a knit 8 % facets went to 65 %).
  *
  * This replaces a greedy pass that refitted one surface at a time against its more precise partners: a
  * cylinder against planes only (no chains of arcs), a cone against one of its two chamfer planes.
@@ -181,6 +187,19 @@ function pairEquations(k1, p1, k2, p2, turns1, turns2, coaxial) {
     const dd = gap(p1, p2), ext = Math.abs(dd - (p1.radius + p2.radius)), int = Math.abs(dd - Math.abs(p1.radius - p2.radius));
     const sg = ext <= int ? 0 : Math.sign(p1.radius - p2.radius) || 1;
     eqs.push({ f: (q1, q2) => (sg === 0 ? gap(q1, q2) - (q1.radius + q2.radius) : gap(q1, q2) - sg * (q1.radius - q2.radius)) });
+    return { eqs };
+  }
+  if (k1 === 'torus' && k2 === 'cylinder') return swap(pairEquations(k2, p2, k1, p1, turns2, turns1, coaxial));
+  if (k1 === 'cylinder' && k2 === 'torus') {
+    const eqs = [];
+    const sq = (q1, q2) => dot(unit(q1.axis), unit(q2.axis));
+    if (turns1 || turns2) eqs.push({ f: sq, ang: true });
+    else if (Math.abs(sq(p1, p2)) > SQUARE) return { why: 'unsquare' };
+    // the foot of the torus's centre on the cylinder's axis: on the spine plane, the major radius away
+    const foot = (q1, q2) => { const d = unit(q1.axis); return add(q1.axisPoint, scale(d, dot(sub(q2.center, q1.axisPoint), d))); };
+    eqs.push({ f: (q1, q2) => dot(sub(foot(q1, q2), q2.center), unit(q2.axis)) },
+      { f: (q1, q2) => norm(sub(foot(q1, q2), q2.center)) - q2.majorRadius },
+      { f: (q1, q2) => q1.radius - q2.minorRadius });
     return { eqs };
   }
   return { why: 'kinds' };
@@ -520,6 +539,13 @@ export function solveTangency(mesh, surfaces, { sigma, accepts, pts, cfg, locks,
     // the most pairs that can be made exact with every member still passing the shared step's check. A round that
     // fails drops pairs: one per failing member, the one pulling hardest on it (multiplier x violation); or, when
     // the set does not solve exactly, every pair the solve left off exact (one at a time took a solve per pair).
+    // Before the first drop, a pair that cannot be made exact on its own two faces, each still passing the check, is
+    // in no answer of the set and goes first: posed far from its case (a turning direction makes parallel or square
+    // an equation), it drove the set's solve to diverge, every pair came out off exact and all went (00191936_0: three
+    // torus pairs 23 to 111 degrees from parallel, 87 pairs to 1). And where the set's own constraints with no pair at
+    // all (its locks, its directions turning or held as in this mode) don't solve, or leave a member failing the
+    // check, no pair dropped helps, so this mode makes none: dropping one pair a round took 75 solves of 61 faces
+    // (00191936_0) and 63 s of an export's 150 (00129368_1, the turning solve stuck at 0.97 whatever was dropped).
     // whole: every pair or nothing
     const solvePairs = (ms, list, mode, whole = false) => {
       const inM = new Set(ms);
@@ -534,6 +560,13 @@ export function solveTangency(mesh, surfaces, { sigma, accepts, pts, cfg, locks,
       }
       if (whole && active.length < list.length) return null;
       const now = (c) => Math.abs(c.f(surfaces.get(c.g)[1], surfaces.get(c.h)[1])) / (c.ang ? 1 : len);
+      const alone = (p) => {
+        const two = [p.g1, p.g2];
+        const res = solveSet(two, [...new Set(two.map(mode).filter((md) => typeof md === 'object'))],
+          p.eqs.map((e) => ({ g: p.g1, h: p.g2, f: e.f, ang: e.ang, pair: p })), surfaces, pts, sigma, mode, sgn, len);
+        return !!res && res.viol <= MADE && two.every((g) => accepts(g, surfaces.get(g)[0], res.params.get(g)));
+      };
+      let screened = false, bare = false;
       while (active.length) {
         const cons = [...lc];
         for (const p of active) for (const e of p.eqs) cons.push({ g: p.g1, h: p.g2, f: e.f, ang: e.ang, pair: p });
@@ -542,6 +575,16 @@ export function solveTangency(mesh, surfaces, { sigma, accepts, pts, cfg, locks,
         const failing = exact ? ms.filter((g) => !accepts(g, surfaces.get(g)[0], res.params.get(g))) : [];
         if (exact && !failing.length) return { active, res, ents, why };
         if (whole) return null;
+        if (!screened) {
+          screened = true;
+          const kept = active.filter((p) => p.value || alone(p));
+          if (kept.length < active.length) { why.alone = (why.alone ?? 0) + active.length - kept.length; active = kept; continue; }
+        }
+        if (!bare) {
+          bare = true;
+          const r0 = solveSet(ms, ents, lc, surfaces, pts, sigma, mode, sgn, len);
+          if (!r0 || r0.viol > MADE || ms.some((g) => !accepts(g, surfaces.get(g)[0], r0.params.get(g)))) break;
+        }
         const drop = new Set();
         if (!exact && res) {
           const at = (g) => res.params.get(g) ?? surfaces.get(g)[1];

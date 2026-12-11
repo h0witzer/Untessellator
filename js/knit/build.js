@@ -14,7 +14,7 @@
  */
 
 import { distNormal, projectOnto, seamAway, unfoldChain, interpolateChain, unit, sub, add, dot, scale, norm, cross,
-  tangentLocus, ontoLocus, cornerOnLocus, exactCurve, evalBSpline } from './geometry.js';
+  tangentLocus, ontoLocus, cornerOnLocus, exactCurve, revolvedCircle, onCurve, evalBSpline } from './geometry.js';
 import { meshTopology, BODY_STRIDE } from './mesh.js';
 import { ssiNow } from './ssi.js';
 import { kernelError, writeStep, readStep } from './occt.js';
@@ -442,6 +442,37 @@ const flagsOf = (v) => ({
  * BUILD's). Returns {shape, faceOf: Map label -> face (or the pieces the repair split it into), info, ratios,
  * boundaryEdges}.
  */
+/**
+ * The volume between the mesh's chords and the surfaces its groups are built on, the sag a tessellation leaves: per
+ * triangle its area times the surface's mean offset from it along the triangle's normal (the mesh winding) less the
+ * part of that offset its corners carry. Over a triangle a quadratic offset's mean is the mean at its sides'
+ * midpoints, and a linear one's the mean at its corners, so the difference is the offset's curved part alone.
+ * A tessellator's vertices are on its surface, so a solid on true surfaces has the mesh's volume plus this, and the
+ * volume check compares with that: against the mesh's alone, 40 holes of 0.6 % of the part across, drawn as 11-gons,
+ * made a correct solid 1.3 % off (00002498_000) and it went to facets. A surface fitted off its vertices is no sag
+ * and stays a volume error: counting the corners' offset too moved the reference with a wrong fit, and the knit kept
+ * a group analytic that is not on its mesh (00006774_036). Facet groups and planes add nothing.
+ */
+export function bulgeVolume(mesh, surfaces, facets = new Set()) {
+  const { V, T, F } = mesh;
+  let bulge = 0;
+  for (let t = 0; t < T.length; t++) {
+    const f = F[t];
+    if (facets.has(f)) continue;
+    const s = surfaces.get(f);
+    if (!s || !s[1] || s[0] === 'plane') continue;
+    const [a, b, c] = T[t].map((v) => V[v]), N = cross(sub(b, a), sub(c, a)), A2 = norm(N);
+    if (!(A2 > 0)) continue;
+    const nf = scale(N, 1 / A2);
+    // the surface's offset at y along nf: its point is y - dist n
+    const off = (y) => { const [dist, n] = distNormal(s[0], s[1], y); return -dist * dot(n, nf); };
+    let d = 0;
+    for (const [p, q] of [[a, b], [b, c], [c, a]]) d += (off(scale(add(p, q), 0.5)) - off(p)) / 3;
+    bulge += (A2 / 2) * d;
+  }
+  return bulge;
+}
+
 export function buildTopo(oc, mesh, surfaces, { facetLabels = null, only = null, variantOf = null, topo: topoIn = null, ssiCache = undefined } = {}) {
   const E = enumOf(oc);
   const { V, T, F, diag: scaleLen } = mesh;
@@ -483,15 +514,38 @@ export function buildTopo(oc, mesh, surfaces, { facetLabels = null, only = null,
     const v = Math.floor(c / BODY_STRIDE);
     const ss = [...facesAt.get(c)].map(surf).filter(Boolean);
     let x = pinchPos.get(c) ?? (ss.length ? projectOnto(ss, V[v], scaleLen) : V[v]);
-    // a corner of two tangent surfaces lies on their contact locus: solved along it, not by projection
+    // a corner of two tangent surfaces lies on their contact locus: solved along it, not by projection; a corner of
+    // two tangent pairs where their loci cross
+    const onAll = (y) => y && ss.every(([k, p]) => Math.abs(distNormal(k, p, y)[0]) <= CONTACT_TOL * scaleLen);
+    if (fl.contact && !pinchPos.has(c) && ss.length >= 3) {
+      const loci = [];
+      for (let i = 0; i < ss.length; i++) for (let j = i + 1; j < ss.length; j++) { const L = tangentLocus(ss[i], ss[j], scaleLen); if (L) loci.push(L); }
+      if (loci.length >= 2) {
+        const y = cornerOnLocus(loci[0], [], x, scaleLen, loci.slice(1));
+        if (onAll(y)) { bump(info, 'corner_on_contact'); bump(info, 'corner_on_loci'); return y; }
+      }
+    }
     if (fl.contact && !pinchPos.has(c)) tangent: for (let i = 0; i < ss.length; i++) for (let j = i + 1; j < ss.length; j++) {
       const L = tangentLocus(ss[i], ss[j], scaleLen);
       if (!L) continue;
       // only where the corner then lies on every one of its surfaces: a 4-face corner that cannot be on
       // the locus and on the rest (inconsistent fits) keeps its projected position
       const y = cornerOnLocus(L, ss.filter((_, k) => k !== i && k !== j), x, scaleLen);
-      if (y && ss.every(([k, p]) => Math.abs(distNormal(k, p, y)[0]) <= CONTACT_TOL * scaleLen)) { x = y; bump(info, 'corner_on_contact'); }
+      if (onAll(y)) { bump(info, 'corner_on_contact'); return y; }
       break tangent;
+    }
+    // a corner of two coaxial surfaces of revolution lies on the circle where they meet, which their edge is
+    // (revolvedCircle): an exact circle edge needs its vertices on it, so the corner is solved along it, not
+    // projected near it (9276_011's cone-cylinder edges became splines 1.07 um off their surfaces)
+    if (fl.exact && !pinchPos.has(c) && ss.length >= 3) {
+      for (let i = 0; i < ss.length; i++) {
+        for (let j = i + 1; j < ss.length; j++) {
+          const L = revolvedCircle(ss[i], ss[j], x, scaleLen);
+          if (!L) continue;
+          const y = cornerOnLocus(L, ss.filter((_, k) => k !== i && k !== j), x, scaleLen);
+          if (onAll(y)) { bump(info, 'corner_on_circle'); return y; }
+        }
+      }
     }
     return x;
   };
@@ -563,9 +617,24 @@ export function buildTopo(oc, mesh, surfaces, { facetLabels = null, only = null,
         const arc = fl.ssi && ss.length === 2 && !locus ? ssiArc(a, b, clean, closed) : null;
         if (arc) { clean = arc; bump(info, 'edges_ssi'); }
         // an exact line or circle where the two surfaces meet in one: CAD tools treat analytic edges
-        // as the intersections they are (fillets, face deletion); a spline through them is only close
-        const ex = fl.exact && ss.length === 2 ? exactCurve(closed ? [...clean, clean[0]] : clean, EXACT_EDGE_TOL * scaleLen) : null;
-        mk = ex ? exactEdge(oc, ex, closed ? [...clean, clean[0]] : clean, closed, v0, v1) : null;
+        // as the intersections they are (fillets, face deletion); a spline through them is only close. Where the
+        // surfaces' kinds fix the curve it is taken from them, not from the points: a tangent pair's contact circle,
+        // and the circle about the common axis of two coaxial surfaces of revolution (a two-point chain on a 0.57 mm
+        // arc of a 9.35 mm cylinder cut square to its axis made a chord 4.3 um inside it)
+        const ring = closed ? [...clean, clean[0]] : clean, tolE = EXACT_EDGE_TOL * scaleLen;
+        let ex = null;
+        if (fl.exact && ss.length === 2) {
+          const known = locus?.circle ? { circle: { ...locus.circle, x: unit(sub(clean[0], locus.circle.c)) } }
+            : locus ? null : revolvedCircle(ss[0], ss[1], clean[0], scaleLen);
+          if (known && onCurve(known, ring, tolE)) {
+            mk = exactEdge(oc, known, ring, closed, v0, v1);
+            if (mk && mk.IsDone()) { ex = known; bump(info, 'edges_from_surfaces'); }
+          }
+          // the vertices off that circle (a corner of four surfaces fitted a hair apart can't lie on all of them):
+          // the line or circle through the chain, which passes through them, as before there was a known curve
+          if (!ex) ex = exactCurve(ring, tolE);
+        }
+        if (!(mk && mk.IsDone())) mk = ex ? exactEdge(oc, ex, ring, closed, v0, v1) : null;
         if (mk && mk.IsDone()) bump(info, ex.line ? 'edges_line' : 'edges_circle');
         else { pc = { pts: clean, closed }; mk = chainEdge(oc, clean, closed, v0, v1, pc); }
       }
@@ -791,7 +860,7 @@ export function buildTopo(oc, mesh, surfaces, { facetLabels = null, only = null,
     }
   }
   tick('ratios', tp);
-  return { shape: result, faceOf: remapped, info, ratios, boundaryEdges };
+  return { shape: result, faceOf: remapped, info, ratios, boundaryEdges, bulge: only ? 0 : bulgeVolume(mesh, surfaces, facets) };
 }
 
 export const SHAPEFIX_BATCH = 500;
@@ -1264,7 +1333,7 @@ function voidsOf(oc, builder, shells, oriented) {
   return units.filter((_, i) => !isVoid.has(i));
 }
 
-export function score(oc, shape, mesh, { roundTrip = true } = {}) {
+export function score(oc, shape, mesh, { roundTrip = true, bulge = 0 } = {}) {
   const E = enumOf(oc);
   const out = {};
   const m = new oc.TopTools_IndexedDataMapOfShapeListOfShape_1();
@@ -1379,8 +1448,10 @@ export function score(oc, shape, mesh, { roundTrip = true } = {}) {
       tick('round_trip', tr);
       if (lost.length) { out.offFaces = [...(out.offFaces ?? []), ...lost]; out.off_mesh = out.offFaces.length; out.round_trip = lost.length; }
     }
+    // against the mesh's volume plus what lies between its chords and the surfaces (bulgeVolume)
     const mv = mesh.volume();
-    out.vol_err = mv ? Math.abs(total - mv) / Math.abs(mv) : null;
+    out.bulge = bulge;
+    out.vol_err = mv ? Math.abs(total - (mv + bulge)) / Math.abs(mv) : null;
     out.solid = comp;
   } catch (err) {
     out.error = kernelError(oc, err).slice(0, 120);
@@ -1580,7 +1651,7 @@ export function better(a, b) {
 //   ShapeUpgrade_UnifySameDomain   adjacent faces on one surface merged, edges on one line or circle joined
 export const TIDY = { SMALL_FACE: 8e-4 };
 
-export function tidy(oc, shape, mesh, info, { smallFaces = true } = {}) {
+export function tidy(oc, shape, mesh, info, { smallFaces = true, bulge = 0 } = {}) {
   const E = enumOf(oc);
   const nFaces = (sh) => subShapes(oc, sh, E.FACE).length;
   const good = (sc) => sc.closed && sc.valid && sc.vol_err !== null && sc.vol_err < 0.01 && !sc.off_mesh;
@@ -1605,7 +1676,7 @@ export function tidy(oc, shape, mesh, info, { smallFaces = true } = {}) {
     f.Perform();
     const fixed = f.FixShape();
     if (nFaces(fixed) < faces) {
-      const sc = score(oc, fixed, mesh);
+      const sc = score(oc, fixed, mesh, { bulge });
       const n = sc.solid ? nFaces(sc.solid) : faces;
       if (good(sc) && n < faces) {
         if (tight(sc.solid)) { info.tidy_small_faces = faces - n; cur = sc.solid; faces = n; }
@@ -1620,7 +1691,7 @@ export function tidy(oc, shape, mesh, info, { smallFaces = true } = {}) {
     u.Build();
     const unified = u.Shape();
     if (nFaces(unified) < faces || nEdges(unified) < nEdges(cur)) {
-      const sc = score(oc, unified, mesh);
+      const sc = score(oc, unified, mesh, { bulge });
       if (good(sc) && !tight(sc.solid)) bump(info, 'tidy_rejected_loose');
       else if (good(sc)) {
         const n = nFaces(sc.solid);
