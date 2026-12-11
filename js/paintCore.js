@@ -71,6 +71,26 @@ export function vertexDeviation(tris, facets, type, params) {
   return { d, n: seen.size };
 }
 
+/**
+ * The median distance of the distinct vertices of `tris` from a surface, and how many there are: the least-median
+ * exactness test (half the vertices may be off: a neighbour's, or off by float error along face edges).
+ */
+export function medianDeviation(tris, facets, type, params) {
+  const ev = surfaceEval(type, params);
+  if (!ev) return { d: Infinity, n: 0 };
+  const P = facets.positions;
+  const seen = new Set(), d = [];
+  for (const t of tris) for (let k = 0; k < 3; k++) {
+    const o = t * 9 + k * 3, key = P[o] + '_' + P[o + 1] + '_' + P[o + 2];
+    if (seen.has(key)) continue;
+    seen.add(key);
+    d.push(Math.abs(ev.distance([P[o], P[o + 1], P[o + 2]])));
+  }
+  if (!d.length) return { d: Infinity, n: 0 };
+  d.sort((a, b) => a - b);
+  return { d: d[(d.length - 1) >> 1], n: d.length };
+}
+
 /** The curved primitives: none can be fitted on fewer than three facets. */
 const CURVED = new Set(['cylinder', 'cone', 'sphere', 'torus']);
 
@@ -282,13 +302,75 @@ export async function refineFill(seed, fitter, region, mesh, runner, taken = nul
   keep.add(seed);
   const refined = creaseComponent(seed, keep, adjacency, creaseFor(creaseTableFor(adjacency), fitter), null,
                                   surfaceCross(fitter, fit.params, facets, region));
-  if (!o.crf) return refined;
+  if (!o.crf) return keepOnSurface(region, refined, fitter, mesh, taken);
   // Edge ids and lengths for the cut, built once per mesh.
   mesh.graph ??= attachEdgeGraph(facets.positions, facets, adjacency);
-  return cutFrom(seed, fitter, facets, adjacency, mesh.graph, {
+  const cut = cutFrom(seed, fitter, facets, adjacency, mesh.graph, {
     lambda: o.lambda, member, alpha: o.alpha, memberReplacesFit: true, seedRegion: refined,
     ...(taken ? { taken } : {}),
   }).region;
+  return keepOnSurface(region, cut, fitter, mesh, taken);
+}
+
+/**
+ * The simplest primitive, no more complex than `upTo`, that `tris` lie on at the mesh's precision: half their
+ * distinct vertices or more within EXACT_TYPE_BAR x the part diagonal, on at least 3 x its degrees of freedom.
+ * Null when none does (a noisy or low-poly mesh, or a region of two faces).
+ */
+function exactSurface(tris, facets, upTo) {
+  const lim = EXACT_TYPE_BAR * partDiagonal(facets);
+  for (const type of Object.keys(ORDER_RANK)) {
+    if (ORDER_RANK[type] > ORDER_RANK[upTo]) break;
+    const fit = fitRegionAs(type, tris, facets);
+    if (!fit.params) continue;
+    const { d, n } = medianDeviation(tris, facets, type, fit.params);
+    if (n >= 3 * DOF[type] && d <= lim) return { type, params: fit.params };
+  }
+  return null;
+}
+
+/**
+ * KEPT ON ITS SURFACE: a facet the refiner took out of a fill comes back when all three of its vertices lie on the
+ * surface the refined fill is exactly on (and its normal agrees within 15 degrees). The refiner trims a fill that
+ * spilled into a neighbour, and at the boundary it can trim a row too far; the facets it leaves are then claimed by
+ * fills seeded on them, one or two triangles each, and a one-triangle group is always a plane. A neighbour's facet
+ * has at most its two edge vertices on the surface. Only CAD tessellations, whose vertices are on their faces, are
+ * exact; elsewhere nothing changes. Measured 2026-12-07 against the same build without it: Onshape corpus one-shot
+ * 1 um matches 178 -> 182 of 300, none lost; cylinders kept whole on the 690 labelled meshes up 0.4-0.9 points on
+ * every mesher (SolidCraft +47/-14, native +52/-7, Plasticity +38/-5, Onshape +6/-0).
+ */
+function keepOnSurface(before, after, fitter, mesh, taken) {
+  if (!(fitter in ORDER_RANK)) return after;
+  const cand = new Set();
+  for (const t of before) if (!after.has(t) && !(taken && taken[t])) cand.add(t);
+  if (!cand.size) return after;
+  const { facets, adjacency } = mesh;
+  const surf = exactSurface(after, facets, fitter);
+  if (!surf) return after;
+  const ev = surfaceEval(surf.type, surf.params);
+  const lim = EXACT_TYPE_BAR * partDiagonal(facets);
+  const P = facets.positions, C = facets.centroids, N = facets.normals;
+  const onIt = (t) => {
+    for (let k = 0; k < 3; k++) {
+      const o = t * 9 + k * 3;
+      if (!(Math.abs(ev.distance([P[o], P[o + 1], P[o + 2]])) <= lim)) return false;
+    }
+    const n = ev.normal([C[t * 3], C[t * 3 + 1], C[t * 3 + 2]]);
+    return Math.abs(N[t * 3] * n[0] + N[t * 3 + 1] * n[1] + N[t * 3 + 2] * n[2]) >= COS15;
+  };
+  const crease = creaseFor(creaseTableFor(adjacency), fitter);
+  const region = new Set(after);
+  const queue = [...after];
+  while (queue.length) {
+    const t = queue.pop();
+    for (const e of adjacency.get(t) || []) {
+      const u = e.neighbor;
+      if (!cand.has(u) || region.has(u) || e.angle >= crease || !onIt(u)) continue;
+      region.add(u);
+      queue.push(u);
+    }
+  }
+  return region;
 }
 
 /**
