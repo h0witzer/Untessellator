@@ -93,8 +93,6 @@ export function medianDeviation(tris, facets, type, params) {
 
 /** The curved primitives: none can be fitted on fewer than three facets. */
 const CURVED = new Set(['cylinder', 'cone', 'sphere', 'torus']);
-/** The seed model's swept classes read as the analytic types they can be, simplest first. */
-const MODEL_FAMILY = { extrusion: ['cylinder'], revolution: ['cylinder', 'cone', 'sphere', 'torus'] };
 
 /** Degrees of freedom of each primitive: an exact fit is evidence only on several times as many vertices. */
 const DOF = { plane: 3, cylinder: 5, cone: 6, sphere: 4, torus: 7 };
@@ -515,18 +513,17 @@ export async function paintWith(runner, seed, mesh, { method, type, taken = null
     // so the piece is the clicked strip alone: one or two triangles fit no curved surface and a longer strip is
     // flat, so it types as nothing or a plane, and the cap above never votes (it needs a fit of the model's type
     // on the piece). There the model's type wins when it fits the whole proposal exactly (surfaceCross's evidence)
-    // and passes through every vertex of the piece. An Extrusion or Revolution call is read as the analytic types
-    // it can be, simplest first. Measured with kd3 + edge6 + r5 (test/growEval.mjs studio:model+r), clean fills:
-    // SolidCraft CAD-style 79.4 -> 81.2, game 61.3 -> 63.6, SolidCraft at OCCT's counts 60.9 -> 61.6, uniform Onshape
-    // 86.2 -> 86.5, every other set the same, spill flat. 1 um corpora, parts whose paint changed: SolidCraft-meshed
-    // 1 -> 4 of 47 matched (won 4, lost 1), uniform 0 -> 2, OCCT 7 -> 7 (no box corner or prism typed a cylinder).
-    const tries = CURVED.has(modelKind) ? [modelKind] : MODEL_FAMILY[String(p.type).toLowerCase()] ?? [];
-    if ((chosen === 'nurbs' || chosen === 'plane') && piece.size < p.region.size) {
-      for (const tryKind of tries) {
-        const m = fitRegionAs(tryKind, p.region, facets);
-        const cross = m.params && !m.degenerate && surfaceCross(tryKind, m.params, facets, p.region);
-        if (cross && [...piece].every((t) => cross(t, t))) { chosen = tryKind; break; }
-      }
+    // and passes through every vertex of the piece. Measured with kd3 + edge6 + r5 (test/growEval.mjs studio:model+r),
+    // clean fills: SolidCraft CAD-style 79.4 -> 80.6, game 61.3 -> 63.6, SolidCraft at OCCT's counts 60.9 -> 61.4,
+    // uniform Onshape 86.2 -> 86.5, every other set the same, spill flat. 1 um corpora, parts whose paint changed:
+    // SolidCraft-meshed 1 -> 4 of 47 matched (won 4, lost 1), uniform 0 -> 2, OCCT 7 -> 7.
+    // Only a curved model type counts. Extrusion and Revolution are not read as cylinders (or cones...): their faces
+    // include planes, and the vertices of a coarse box corner or prism lie exactly on a cylinder. Read that way, the
+    // 1 um OCCT corpus's 40 changed parts went 30 -> 15 matched for SolidCraft CAD-style fills 80.6 -> 81.2.
+    if (CURVED.has(modelKind) && (chosen === 'nurbs' || chosen === 'plane') && piece.size < p.region.size) {
+      const m = fitRegionAs(modelKind, p.region, facets);
+      const cross = m.params && !m.degenerate && surfaceCross(modelKind, m.params, facets, p.region);
+      if (cross && [...piece].every((t) => cross(t, t))) chosen = modelKind;
     }
     out.orderedType = chosen;
     kind = chosen === 'nurbs' ? null : chosen;
