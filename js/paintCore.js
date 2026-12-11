@@ -16,7 +16,7 @@
 
 import { buildFacets, buildAdjacency, dot } from './meshCore.js';
 import { paintFrom, surfaceEval, creaseFor, creaseComponent, creaseTableFor, surfaceCross, surfacePredicts,
-         partDiagonal, EXACT_TYPE_BAR } from './regionGrow.js';
+         partDiagonal, EXACT_TYPE_BAR, lowPolyDefaults } from './regionGrow.js';
 import { fitRegionAs, classifyRegion } from './gaussMap.js';
 import { attachCurvature } from './curvature.js';
 import { buildFeatures, proposeRegion, surfaceHypothesis, fitterFor, patchNeighbours } from './seedNet.js';
@@ -141,6 +141,70 @@ export function typeFinalGroup(tris, facets, painted, { bar = EXACT_TYPE_BAR, lo
 
 /** The part diagonal typeFinalGroup measures exactness against (cached per facets object). */
 export { partDiagonal };
+
+/** simplestExactType's bar, x the part diagonal: the export check's "on its surface" (deviation view's 1e-5). */
+export const SIMPLEST_EXACT_BAR = 1e-5;
+
+/** The primitives, simplest first. */
+const SIMPLEST_FIRST = Object.keys(ORDER_RANK).sort((a, b) => ORDER_RANK[a] - ORDER_RANK[b]);
+
+/**
+ * SIMPLEST EXACT TYPE. A finished curved group takes the simplest type whose fit holds it exactly: every vertex
+ * within `bar` x the part diagonal, and every facet facing along the surface (within growth's angle tolerance,
+ * widened on low-poly meshes as lowPolyDefaults does). Only simpler types than the group's own are tried, so a group
+ * never gains parameters; a group no simpler type holds keeps its type. As in typeFinalGroup, an exact fit counts
+ * only on `support` x the type's degrees of freedom distinct vertices: on fewer, a cylinder holds a 5-facet sliver
+ * of anything (00003043_030: seven such slivers retyped cone -> cylinder took the export from analytic to hybrid).
+ *
+ * Why: on the Onshape gallery set most "face types differ" misses were pure groups typed one step too complex: whole
+ * cylinders painted as cones (00000378_011: 40 of them), a cylinder as a cone beside its siblings, a stray torus.
+ * typeFinalGroup only retypes to classifyRegion's single choice, and only within 1e-6, so a cone fit that matches a
+ * cylinder's residual keeps the cone. Taken from untessellator-rs (refine::simplest_types, MIT OR Apache-2.0), where it
+ * runs on every finished group.
+ *
+ * @returns {string|null} the simpler type, or null to keep `type`
+ */
+export function simplestExactType(tris, facets, type, adjacency, { bar = SIMPLEST_EXACT_BAR, support = 3 } = {}) {
+  const own = ORDER_RANK[type];
+  const set = tris instanceof Set ? tris : new Set(tris);
+  if (!(own > 0) || set.size < 3) return null;
+  const tol = bar * partDiagonal(facets);
+  const cosTol = Math.cos((lowPolyDefaults(adjacency).angleTol ?? 15) * DEG);
+  const vertices = distinctVertices(set, facets);
+  for (const k of SIMPLEST_FIRST) {
+    if (ORDER_RANK[k] >= own) break;
+    if (vertices < support * DOF[k]) continue;
+    const fit = fitRegionAs(k, set, facets);
+    if (fit.params && holdsExactly(set, facets, k, fit.params, tol, cosTol)) return k;
+  }
+  return null;
+}
+
+/** How many distinct vertices `tris` has (by exact position, as vertexDeviation counts them). */
+function distinctVertices(tris, facets) {
+  const P = facets.positions, seen = new Set();
+  for (const t of tris) for (let k = 0; k < 3; k++) { const o = t * 9 + k * 3; seen.add(P[o] + '_' + P[o + 1] + '_' + P[o + 2]); }
+  return seen.size;
+}
+
+/** Every vertex of `tris` within `tol` of the surface, and every facet's normal within acos(cosTol) of it. */
+function holdsExactly(tris, facets, type, params, tol, cosTol) {
+  const ev = surfaceEval(type, params);
+  if (!ev) return false;
+  const P = facets.positions, N = facets.normals, C = facets.centroids, D = facets.degenerate;
+  for (const t of tris) {
+    if (!D[t]) {
+      const c = [C[3 * t], C[3 * t + 1], C[3 * t + 2]];
+      const n = ev.normal(c);
+      if (Math.abs(N[3 * t] * n[0] + N[3 * t + 1] * n[1] + N[3 * t + 2] * n[2]) < cosTol) return false;
+    }
+    for (let k = 0; k < 3; k++) {
+      const o = t * 9 + k * 3;
+      if (Math.abs(ev.distance([P[o], P[o + 1], P[o + 2]])) > tol) return false;
+    }
+  }
+  return true;
+}
 
 /**
  * The piece of `region` connected to `seed` across edges below `creaseDeg` (or creases `cross`, a
