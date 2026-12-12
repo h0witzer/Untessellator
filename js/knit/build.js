@@ -450,8 +450,8 @@ const flagsOf = (v) => ({
  * A tessellator's vertices are on its surface, so a solid on true surfaces has the mesh's volume plus this, and the
  * volume check compares with that: against the mesh's alone, 40 holes of 0.6 % of the part across, drawn as 11-gons,
  * made a correct solid 1.3 % off (00002498_000) and it went to facets. A surface fitted off its vertices is no sag
- * and stays a volume error: counting the corners' offset too moved the reference with a wrong fit, and the knit kept
- * a group analytic that is not on its mesh (00006774_036). Facet groups and planes add nothing.
+ * and stays a volume error: counting the corners' offset too would move the reference with a wrong fit. Facet groups
+ * and planes add nothing.
  */
 export function bulgeVolume(mesh, surfaces, facets = new Set()) {
   const { V, T, F } = mesh;

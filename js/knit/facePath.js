@@ -26,9 +26,12 @@ import { score, subShapes, OFF_MESH } from './build.js';
 import { previewMesh } from './preview.js';
 import { FREEFORM_MIN_FACETS } from './index.js';
 import { brepNow, brepDoc } from './brep.js';
+import { distNormal, sub, add, dot, scale, cross, norm } from './geometry.js';
 
 // how near the mesh a surface counts as found (ml surfaceScore's tolerance), as a part of the diagonal
 const CLOSE = 1e-3;
+// a triangle's centroid, in barycentric coordinates
+const THIRDS = [1 / 3, 1 / 3, 1 / 3];
 
 export function hasFreeform(labels, surfaces) {
   const count = new Map();
@@ -105,7 +108,7 @@ function attempt(oc, { positions, labels, surfaces, bodies = null, names = null,
   try { fx = faceExport({ positions, labels, surfaces, bodies }, { part, split, names }); } catch (err) { return { rejected: `threw: ${String(err?.message ?? err).slice(0, 160)}`, info: {} }; }
   const info = { ...fx.report.info, face_ms: Math.round(performance.now() - t0) };
   if (fx.error) return { rejected: fx.error, info };
-  if (judge === 'brep') return attemptBrep(fx, info, { positions, labels, oriented }, close, t0);
+  if (judge === 'brep') return attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close, t0);
   info.judge = 'occt';
   let shape = readStep(oc, fx.step);
   if (!shape) return { rejected: 'the kernel could not read it', info };
@@ -183,7 +186,8 @@ function attempt(oc, { positions, labels, surfaces, bodies = null, names = null,
     const e1 = [pp[o + 3] - pp[o], pp[o + 4] - pp[o + 1], pp[o + 5] - pp[o + 2]], e2 = [pp[o + 6] - pp[o], pp[o + 7] - pp[o + 1], pp[o + 8] - pp[o + 2]];
     wArea[o / 3] = wArea[o / 3 + 1] = wArea[o / 3 + 2] = Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]) / 6;
   }
-  const { far, beyond, near: nearFar, totalNear } = strays(pp, positions, mesh.diag, null, false, wArea);
+  const bm = close ? bentMesh(positions, labels, surfaces) : null;
+  const { far, beyond, near: nearFar, totalNear } = strays(pp, positions, mesh.diag, null, false, wArea, false, bm?.bend);
   info.preview_far = far; info.preview_beyond = beyond; info.preview_close = nearFar / (totalNear || 1);
   if (beyond > 0 || far > 0.01 * (preview.positions.length / 3)) return { rejected: `off the mesh (${beyond} points past 1%, ${far} past 0.5% of its size)`, info };
   const nT = positions.length / 9, cen = new Float64Array(nT * 3), area = new Float64Array(nT);
@@ -209,7 +213,8 @@ function attempt(oc, { positions, labels, surfaces, bodies = null, names = null,
   // a surface counts as found (CLOSE x diag, the surface scorer's tolerance) both ways, over 99% of points and area
   if (close && info.mesh_close > 0.01 && info.preview_close <= 0.01) {
     // the preview's triangles are chords, up to its deflection (CLOSE x diag itself, more on B-splines) off the faces:
-    // a mesh point past CLOSE from them is measured again to the surface of the face it is nearest
+    // a mesh point past CLOSE from them is measured again, bent by its own surface's sag (bentMesh), to the surface of
+    // the face it is nearest
     const sas = new Map(), tol = CLOSE * mesh.diag, limit = 0.01 * back.total;
     // (a point with no preview triangle within reach is past it whatever the surface)
     let past = back.near;
@@ -218,7 +223,7 @@ function attempt(oc, { positions, labels, surfaces, bodies = null, names = null,
       const f = preview.face[t];
       let sa = sas.get(f);
       if (!sa) { sa = new oc.ShapeAnalysis_Surface(oc.BRep_Tool.Surface_2(oc.TopoDS.Face_1(faces[f]))); sas.set(f, sa); }
-      const gp = new oc.gp_Pnt_3(cen[i * 3], cen[i * 3 + 1], cen[i * 3 + 2]);
+      const q = bm.point(i, THIRDS), gp = new oc.gp_Pnt_3(q[0], q[1], q[2]);
       sa.ValueOfUV(gp, 1e-9 * mesh.diag).delete();
       gp.delete();
       if (!(sa.Gap() <= tol)) past += area[i];
@@ -240,7 +245,7 @@ function attempt(oc, { positions, labels, surfaces, bodies = null, names = null,
  * mesh and the mesh on the preview, and after a knit as close as a found surface), the faces named by their written
  * order (faceKeys): nothing is read back, so nothing is split or added.
  */
-function attemptBrep(fx, info, { positions, labels, oriented }, close, t0) {
+function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close, t0) {
   const brep = brepNow();
   if (!brep) return { rejected: 'the checker is not loaded', info };
   const mesh = new KnitMesh(positions, labels, { oriented });
@@ -270,7 +275,8 @@ function attemptBrep(fx, info, { positions, labels, oriented }, close, t0) {
     const e1 = [pp[o + 3] - pp[o], pp[o + 4] - pp[o + 1], pp[o + 5] - pp[o + 2]], e2 = [pp[o + 6] - pp[o], pp[o + 7] - pp[o + 1], pp[o + 8] - pp[o + 2]];
     wArea[o / 3] = wArea[o / 3 + 1] = wArea[o / 3 + 2] = Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]) / 6;
   }
-  const fwd = strays(pp, positions, mesh.diag, null, false, wArea, true);
+  const bm = close ? bentMesh(positions, labels, surfaces) : null;
+  const fwd = strays(pp, positions, mesh.diag, null, false, wArea, true, bm?.bend);
   info.preview_far = fwd.far; info.preview_beyond = fwd.beyond; info.preview_close = fwd.near / (fwd.totalNear || 1);
   if (fwd.beyond > 0 || fwd.far > 0.01 * (pp.length / 3)) {
     const faces = new Set((fwd.beyondAt.length ? fwd.beyondAt : fwd.farAt).map((i) => preview.face[Math.floor(i / 3)]));
@@ -297,7 +303,8 @@ function attemptBrep(fx, info, { positions, labels, oriented }, close, t0) {
     return { rejected: `the mesh off the solid (${((100 * back.beyond) / back.total).toFixed(2)}% of its area past 1%, ${((100 * back.far) / back.total).toFixed(2)}% past 0.5% of its size)`, info, bad };
   }
   if (close && info.mesh_close > 0.01 && info.preview_close <= 0.01) {
-    // a mesh point past CLOSE from the preview is measured again to the surface of the face it is nearest
+    // a mesh point past CLOSE from the preview is measured again, bent by its own surface's sag (bentMesh), to the
+    // surface of the face it is nearest
     const tol = CLOSE * mesh.diag;
     let past = back.near;
     for (const [i] of back.flagged) past -= area[i];
@@ -305,7 +312,7 @@ function attemptBrep(fx, info, { positions, labels, oriented }, close, t0) {
     for (const [i, t] of back.flagged) { const f = preview.face[t]; (byFace.get(f) ?? byFace.set(f, []).get(f)).push(i); }
     for (const [f, idx] of byFace) {
       const pts = new Float64Array(idx.length * 3);
-      idx.forEach((i, k) => { pts[k * 3] = cen[i * 3]; pts[k * 3 + 1] = cen[i * 3 + 1]; pts[k * 3 + 2] = cen[i * 3 + 2]; });
+      idx.forEach((i, k) => { const q = bm.point(i, THIRDS); pts[k * 3] = q[0]; pts[k * 3 + 1] = q[1]; pts[k * 3 + 2] = q[2]; });
       const d = brep.distances(f, pts);
       idx.forEach((i, k) => { if (!(d && d[k] <= tol)) past += area[i]; });
     }
@@ -384,14 +391,75 @@ function keysByPlace(oc, faces, keys, P) {
 }
 
 /**
+ * The mesh as its own surfaces bend it, for the after-knit closeness: a point of triangle t moved along t's normal by
+ * the sag of t's group's surface there, the surface's offset at the point less the part its corners carry (the
+ * volume check's rule, build.js bulgeVolume). A tessellator's vertices are on its surfaces and its chords cut across
+ * them, so a face on the true surface is the sag off the chords and on the mesh so bent: against the bare chords a
+ * pin 10 mm across drawn as a coarse polygon (00006774_036) had its exact cylinder and end caps 1.3 mm off its mesh,
+ * past 0.1 % of the part's size. A surface off its vertices is no sag and stays off. Groups with no surface given
+ * (fitted here as B-splines) and planes are not bent.
+ * bend(p, t): the distance from p to triangle t so bent (at the point of t nearest p); point(t, l): t's point at
+ * barycentric l, bent.
+ */
+function bentMesh(P, labels, surfaces) {
+  const cache = new Map();
+  const tri = (t) => {
+    if (cache.has(t)) return cache.get(t);
+    let c = null;
+    const s = surfaces.get(labels[t]);
+    if (s && s[1] && s[0] !== 'plane') {
+      const o = t * 9, a = [P[o], P[o + 1], P[o + 2]], b = [P[o + 3], P[o + 4], P[o + 5]], d = [P[o + 6], P[o + 7], P[o + 8]];
+      const N = cross(sub(b, a), sub(d, a)), A2 = norm(N);
+      if (A2 > 0) {
+        const nf = scale(N, 1 / A2), off = (y) => { const [dist, n] = distNormal(s[0], s[1], y); return -dist * dot(n, nf); };
+        c = { nf, off, corner: [off(a), off(b), off(d)] };
+      }
+    }
+    cache.set(t, c);
+    return c;
+  };
+  const point = (t, l) => {
+    const o = t * 9, y = [0, 1, 2].map((k) => l[0] * P[o + k] + l[1] * P[o + 3 + k] + l[2] * P[o + 6 + k]), c = tri(t);
+    if (!c) return y;
+    const sag = c.off(y) - (l[0] * c.corner[0] + l[1] * c.corner[1] + l[2] * c.corner[2]);
+    return Number.isFinite(sag) ? add(y, scale(c.nf, sag)) : y;
+  };
+  const bend = (p, t) => {
+    const o = t * 9, q = point(t, nearestBary([P[o], P[o + 1], P[o + 2]], [P[o + 3], P[o + 4], P[o + 5]], [P[o + 6], P[o + 7], P[o + 8]], p));
+    return norm(sub(p, q));
+  };
+  return { bend, point };
+}
+
+/** The barycentric coordinates of the point of triangle abc nearest p (Ericson's closest point on a triangle). */
+function nearestBary(a, b, c, p) {
+  const ab = sub(b, a), ac = sub(c, a), ap = sub(p, a), d1 = dot(ab, ap), d2 = dot(ac, ap);
+  if (d1 <= 0 && d2 <= 0) return [1, 0, 0];
+  const bp = sub(p, b), d3 = dot(ab, bp), d4 = dot(ac, bp);
+  if (d3 >= 0 && d4 <= d3) return [0, 1, 0];
+  const vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) { const v = d1 / (d1 - d3); return [1 - v, v, 0]; }
+  const cp = sub(p, c), d5 = dot(ab, cp), d6 = dot(ac, cp);
+  if (d6 >= 0 && d5 <= d6) return [0, 0, 1];
+  const vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) { const w = d2 / (d2 - d6); return [1 - w, 0, w]; }
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); return [0, 1 - w, w]; }
+  const den = 1 / (va + vb + vc), v = vb * den, w = vc * den;
+  return [1 - v - w, v, w];
+}
+
+/**
  * How many of the points `pts` (flat xyz) lie farther than CLOSE x diag from the triangle soup P (near), farther than
  * OFF_MESH / 2 x diag (far), and farther than OFF_MESH x diag (beyond): exact point-triangle distances over a grid of
  * the triangles. w: a weight per point (near, far, beyond and total then sums of them; wNear for near and totalNear
  * alone, w unless given). flag: also list the points past
  * CLOSE with the triangle each is nearest ([point, triangle]; one past the 1-ring of cells is not listed). mark: also
- * list the points past half OFF_MESH (farAt) and past OFF_MESH (beyondAt).
+ * list the points past half OFF_MESH (farAt) and past OFF_MESH (beyondAt). bend: P's triangles as their surfaces
+ * bend them, for the CLOSE test (bentMesh's bend: a point past CLOSE of the bare triangles but within it of one so bent
+ * is near).
  */
-function strays(pts, P, diag, w = null, flag = false, wNear = w, mark = false) {
+function strays(pts, P, diag, w = null, flag = false, wNear = w, mark = false, bend = null) {
   const h = (OFF_MESH / 2) * diag, cells = new Map(), key = (x, y, z) => `${x},${y},${z}`;
   const nT = P.length / 9;
   for (let t = 0; t < nT; t++) {
@@ -427,12 +495,20 @@ function strays(pts, P, diag, w = null, flag = false, wNear = w, mark = false) {
     }
     return Math.sqrt(best);
   };
+  // whether a triangle of the 1-ring round p is within CLOSE of it as bend measures
+  const nearBent = (p) => {
+    const c = p.map((x) => Math.floor(x / h));
+    for (let x = c[0] - 1; x <= c[0] + 1; x++) for (let y = c[1] - 1; y <= c[1] + 1; y++) for (let z = c[2] - 1; z <= c[2] + 1; z++) {
+      for (const t of cells.get(key(x, y, z)) ?? []) if (bend(p, t) <= CLOSE * diag) return true;
+    }
+    return false;
+  };
   let close = 0, totalNear = 0, far = 0, beyond = 0, total = 0;
   const flagged = [], farAt = [], beyondAt = [];
   for (let i = 0; i < pts.length; i += 3) {
     const p = [pts[i], pts[i + 1], pts[i + 2]], wi = w ? w[i / 3] : 1, wn = wNear ? wNear[i / 3] : 1, d = near(p, 1);
     total += wi; totalNear += wn;
-    if (d > CLOSE * diag) { close += wn; if (flag && bestT >= 0) flagged.push([i / 3, bestT]); }
+    if (d > CLOSE * diag && !(bend && nearBent(p))) { close += wn; if (flag && bestT >= 0) flagged.push([i / 3, bestT]); }
     if (d <= h) continue;
     far += wi;
     if (mark) farAt.push(i / 3);
