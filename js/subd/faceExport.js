@@ -20,6 +20,7 @@
 import { findBodies } from '../bodies.js';
 import { faceSolidSplit } from './faceSolid.js';
 import { faceStep } from './faceStep.js';
+import { brepDoc, brepNow } from '../knit/brep.js';
 import { ANALYTIC } from './analytic.js';
 import { KnitMesh } from '../knit/mesh.js';
 import { shareAxes } from '../knit/axes.js';
@@ -137,7 +138,22 @@ export function faceExport({ positions, labels, surfaces, bodies = null }, { par
   info.bulge_volume = bulge;
   info.loose_edges = loose.sort((a, b) => b.tol - a.tol).slice(0, 10);
   const tol = Math.max(...solids.map((s) => s.tolerance));
-  const step = faceStep(solids, { name: part, tol });
+  // the file from rust/brep's own writer (each edge its 3D curve alone, no seams: as the Onshape originals every
+  // reader takes are written) once brep.wasm is loaded; faceStep's when it isn't, or if the writer refuses the record
+  let step = null;
+  const brep = brepNow();
+  if (brep) {
+    try {
+      step = brep.step({ name: part, stamp: new Date().toISOString().slice(0, 19), ...brepDoc(solids) });
+      info.step_writer = 'brep';
+    } catch (e) {
+      info.step_writer_error = String(e?.message ?? e).slice(0, 200);
+    }
+  }
+  if (!step) {
+    step = faceStep(solids, { name: part, tol });
+    info.step_writer = 'faceStep';
+  }
   info.step_faces = solids.reduce((s, x) => s + x.faces.length, 0);
   final.sort((x, y) => x[0] - y[0]);
   return {

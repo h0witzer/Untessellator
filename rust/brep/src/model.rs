@@ -16,6 +16,12 @@ use serde::Deserialize;
 pub struct Doc {
     #[serde(default)]
     pub stem: Option<String>,
+    /// the product's name in a written file
+    #[serde(default)]
+    pub name: Option<String>,
+    /// a written file's time stamp (ISO 8601)
+    #[serde(default)]
+    pub stamp: Option<String>,
     #[serde(default)]
     pub diag: Option<f64>,
     pub solids: Vec<SolidIn>,
@@ -29,6 +35,9 @@ pub struct SolidIn {
     pub points: Vec<V3>,
     pub faces: Vec<FaceIn>,
     pub edges: Vec<EdgeIn>,
+    /// the solid's shells as face lists, the first its outside, the rest voids (absent: all faces, one shell)
+    #[serde(default)]
+    pub shells: Option<Vec<Vec<usize>>>,
 }
 
 #[derive(Deserialize)]
@@ -70,12 +79,19 @@ pub struct SplineIn {
     pub pu: Option<usize>,
     #[serde(default)]
     pub pv: Option<usize>,
+    /// a rational surface's weights, as the poles (u rows)
+    #[serde(default)]
+    pub weights: Option<Vec<Vec<f64>>>,
 }
 
 #[derive(Deserialize)]
 pub struct BoundIn {
     pub outer: bool,
+    #[serde(default)]
     pub edges: Vec<UseIn>,
+    /// a bound that is one vertex (VERTEX_LOOP: a cone's apex, a sphere's pole), in place of edges
+    #[serde(default)]
+    pub vertex: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +112,9 @@ pub struct EdgeIn {
     pub pcurves: Vec<PcIn>,
     #[serde(default)]
     pub seam: Option<SeamIn>,
+    /// an edge of no length (a cone's apex, a sphere's pole, as some readers keep them): never written
+    #[serde(default)]
+    pub degenerate: bool,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +122,9 @@ pub struct CurveIn {
     pub p: usize,
     pub knots: Vec<f64>,
     pub poles: Vec<Vec<f64>>,
+    /// a rational curve's weights
+    #[serde(default)]
+    pub weights: Option<Vec<f64>>,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +138,7 @@ pub struct PcIn {
 #[derive(Deserialize)]
 pub struct SeamIn {
     pub face: usize,
+    #[serde(default)]
     pub pcurves: Vec<CurveIn>,
 }
 
@@ -125,12 +148,17 @@ pub struct ExactIn {
     pub line: Option<LineIn>,
     #[serde(default)]
     pub circle: Option<CircleIn>,
+    #[serde(default)]
+    pub ellipse: Option<EllipseIn>,
 }
 
 #[derive(Deserialize)]
 pub struct LineIn {
     pub o: V3,
     pub d: V3,
+    /// the length of the written VECTOR (any positive number; the edge's own length where known)
+    #[serde(default)]
+    pub len: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +167,16 @@ pub struct CircleIn {
     pub n: V3,
     pub r: f64,
     pub x: V3,
+}
+
+/// c + a cos t x + b sin t (n x x), a the major radius
+#[derive(Deserialize)]
+pub struct EllipseIn {
+    pub c: V3,
+    pub n: V3,
+    pub x: V3,
+    pub a: f64,
+    pub b: f64,
 }
 
 /// An exact edge curve, as written (LINE or CIRCLE), with no pcurves in the file.
@@ -216,11 +254,17 @@ pub struct Solid {
 }
 
 fn curve2(c: &CurveIn) -> Result<Curve2, String> {
+    if c.weights.is_some() {
+        return Err("a rational pcurve (not judged yet)".to_string());
+    }
     let poles = c.poles.iter().map(|q| if q.len() >= 2 { Ok([q[0], q[1]]) } else { Err("pcurve pole of fewer than 2 numbers".to_string()) }).collect::<Result<Vec<_>, _>>()?;
     Curve2::new(c.p, c.knots.clone(), poles)
 }
 
 fn curve3(c: &CurveIn) -> Result<Curve3, String> {
+    if c.weights.is_some() {
+        return Err("a rational curve (not judged yet)".to_string());
+    }
     let poles = c.poles.iter().map(|q| if q.len() >= 3 { Ok([q[0], q[1], q[2]]) } else { Err("curve pole of fewer than 3 numbers".to_string()) }).collect::<Result<Vec<_>, _>>()?;
     Curve3::new(c.p, c.knots.clone(), poles)
 }
@@ -239,6 +283,7 @@ fn surface(p: &ParamsIn) -> Result<Surf, String> {
                 k => return Err(format!("no surface kind {k}")),
             }
         }
+        ParamsIn::Spline(s) if s.weights.is_some() => return Err("a rational surface (not judged yet)".to_string()),
         ParamsIn::Spline(s) => Surf::BSpline(BSurf::new(s.pu.unwrap_or(3), s.pv.unwrap_or(3), s.tu.clone(), s.tv.clone(), s.poles.clone())?),
     })
 }
@@ -262,6 +307,12 @@ impl Solid {
             .iter()
             .enumerate()
             .map(|(ei, e)| {
+                if e.degenerate {
+                    return Err(format!("edge {ei}: a degenerate edge (not judged yet)"));
+                }
+                if matches!(&e.exact, Some(ExactIn { ellipse: Some(_), .. })) {
+                    return Err(format!("edge {ei}: an ellipse (not judged yet)"));
+                }
                 let spline = e.curve.as_ref().map(curve3).transpose().map_err(|x| format!("edge {ei}: {x}"))?;
                 let exact = match &e.exact {
                     Some(ExactIn { line: Some(l), .. }) => Some(Exact::Line { o: l.o, d: unit(l.d) }),
@@ -284,6 +335,9 @@ impl Solid {
                 Ok(Edge { v0: e.v0, v1: e.v1, spline, exact, pcurves, seam })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        if let Some((fi, _)) = s.faces.iter().enumerate().find(|(_, f)| f.bounds.iter().any(|b| b.vertex.is_some())) {
+            return Err(format!("face {fi}: a vertex loop (not judged yet)"));
+        }
         for (fi, f) in faces.iter().enumerate() {
             for l in &f.loops {
                 if let Some(u) = l.uses.iter().find(|u| u.e >= edges.len()) {

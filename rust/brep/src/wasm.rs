@@ -115,3 +115,23 @@ pub unsafe extern "C" fn brep_distances(face: usize, p: *const f64, n: usize) ->
 pub extern "C" fn brep_dist_ptr() -> *const f64 {
     DIST.with(|b| b.borrow().as_ptr())
 }
+
+/// Writes the STEP file of the n bytes of JSON at p (a record, model.rs) with rust/brep's own writer (step.rs);
+/// pcurves != 0: each fitted edge's pcurves too (as the writer's default). Returns the length of the result, read from brep_report_ptr: the
+/// file, or (when it cannot be written) JSON {"error": why}.
+///
+/// # Safety
+/// p..p+n is the caller's JSON, written into memory from brep_alloc.
+#[no_mangle]
+pub unsafe extern "C" fn brep_step(p: *const u8, n: usize, pcurves: u32) -> usize {
+    let text = std::str::from_utf8(std::slice::from_raw_parts(p, n)).unwrap_or("");
+    let opts = crate::step::Options { pcurves: pcurves != 0, ..Default::default() };
+    let out = serde_json::from_str::<Doc>(text)
+        .map_err(|e| format!("unreadable: {e}"))
+        .and_then(|doc| crate::step::write(&doc, &opts))
+        .unwrap_or_else(|e| serde_json::json!({ "error": e }).to_string())
+        .into_bytes();
+    let len = out.len();
+    REPORT.with(|b| *b.borrow_mut() = out);
+    len
+}

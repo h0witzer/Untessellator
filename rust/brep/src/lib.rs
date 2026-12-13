@@ -11,6 +11,7 @@ pub mod check;
 pub mod math;
 pub mod model;
 pub mod nurbs;
+pub mod step;
 pub mod surface;
 pub mod tess;
 pub mod watch;

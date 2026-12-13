@@ -14,6 +14,7 @@
  *   const brep = await loadBrep();
  *   const { report, preview } = brep.judge(brepDoc(fx.solids, diag), { mesh: true });
  *   const d = brep.distances(face, Float64Array.of(x, y, z, ...));     // after judge, its solids
+ *   const text = brep.step({ name, stamp, ...brepDoc(fx.solids) });     // the STEP file, our own writer
  *
  * preview as knit/preview.js gives it: {positions, normals (9 a triangle), face (Int32Array, per triangle, counted
  * across the solids in order), types (per face), edges (6 a segment, seams left out), faces}.
@@ -85,6 +86,26 @@ function wrap(x) {
       };
       preview.faces = preview.types.length;
       return { report, preview };
+    },
+    /**
+     * The STEP file of doc (brepDoc's, with name and stamp) from rust/brep's own writer (rust/brep/src/step.rs): an
+     * exact edge its 3D curve alone and no seam a reader lays itself, as the Onshape originals every reader takes are
+     * written; a fitted edge with its pcurves (pcurves: false leaves them out). Throws with the writer's reason when
+     * the record can't be written.
+     */
+    step(doc, { pcurves = true } = {}) {
+      const bytes = enc.encode(JSON.stringify(doc));
+      const p = x.brep_alloc(bytes.length);
+      new Uint8Array(x.memory.buffer, p, bytes.length).set(bytes);
+      let n;
+      try {
+        n = x.brep_step(p, bytes.length, pcurves ? 1 : 0);
+      } finally {
+        x.brep_free(p, bytes.length);
+      }
+      const text = dec.decode(new Uint8Array(x.memory.buffer, x.brep_report_ptr(), n));
+      if (!text.startsWith('ISO-10303-21;')) throw new Error(`STEP writer: ${JSON.parse(text).error}`);
+      return text;
     },
     /** How far each point (x, y, z in turn) is from face's surface (the last judged solids; faces counted across them). */
     distances(face, pts) {
