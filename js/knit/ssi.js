@@ -24,7 +24,7 @@ export class SsiError extends Error {
 
 let loading = null, ready = null;
 
-/** The module, instantiated once (loadOcct starts it beside the kernel). */
+/** The module, instantiated once (loadOwn, or loadOcct with OCCT, starts it beside the engine). */
 export function loadSsi() {
   loading ??= (async () => {
     const url = new URL('./ssi/ssi.wasm', import.meta.url);

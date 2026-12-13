@@ -48,6 +48,9 @@ pub unsafe extern "C" fn brep_judge(p: *const u8, n: usize, deflection: f64, bud
     let mut r = match serde_json::from_str::<Doc>(text) {
         Ok(doc) => {
             SOLIDS.with(|b| *b.borrow_mut() = solids_of(&doc).unwrap_or_default());
+            if let Some(m) = doc.max_problems {
+                opts.max_problems = m;
+            }
             judge(&doc, &opts, &watch)
         }
         Err(e) => Report { error: Some(format!("unreadable: {e}")), ..Default::default() },

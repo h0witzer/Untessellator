@@ -1,8 +1,9 @@
 /**
- * knit/worker.js — the studio's STEP export and Repair off the main thread: the geometry kernel's builds
- * run for seconds to minutes and would freeze the page. One build per worker (a build that throws can leave
- * the kernel's memory corrupt), but the kernel starts loading as soon as the worker does: the studio starts the
- * next worker when a mesh opens and after each build, so Export rarely waits for the 50 MB kernel.
+ * knit/worker.js — the studio's STEP export and Repair off the main thread: the builds run for seconds to minutes
+ * and would freeze the page. The engine is our own (knit/own: the builder, rust/brep's checker and STEP writer,
+ * about 1.3 MB of WebAssembly); options.engine 'occt' builds with OCCT instead, the test oracle. One build per
+ * worker (nothing a failed build leaves behind reaches the next), but the engine starts loading as soon as the
+ * worker does: the studio starts the next worker when a mesh opens and after each build.
  *
  * A part with freeform groups (painted groups with no surface) goes the face path first (knit/facePath.js: one
  * trimmed face per group, the STEP written without the kernel, judged and tessellated by our own checker, knit/brep.js),
@@ -14,10 +15,11 @@
  * result, which the studio keeps if it stops the worker during the rung.
  *
  * Message in:  {positions: Float64Array (9 per triangle), labels: Int32Array, surfaces: [[id, [type,
- *               params]], ...], options: {budget?, fallback?, deadline?, mode?, keep?, facePath?}, repair?: true,
+ *               params]], ...], options: {budget?, fallback?, deadline?, mode?, keep?, facePath?, engine?}, repair?: true,
  *               bodies?: Int32Array (a body id per triangle), names?: {id: name}, oriented?: true, part?: name}
  * Messages out: {type: 'status', text} while the kernel loads, {type: 'progress', builds, ok, trying?, body?} per
- *               build; with several bodies {type: 'body', id, name, brep, report} as each is built (BRep text: a
+ *               build; with several bodies {type: 'body', id, name, brep, report} as each is built (the body's record as
+ *               text, knit/own/check.js brepText, or OCCT's BRep text with engine 'occt': a
  *               hard stop keeps these, and the next run gets them back as options.keep, [[id, {brep, report}]], with
  *               mode 'faceted' for the rest); then {type: 'done', step, report, preview} or {type: 'error', message}; preview is the
  *               solid tessellated for the studio to show before saving (knit/preview.js), or null. With repair: no STEP;
@@ -28,19 +30,27 @@
 
 import { loadOcct, knitSolid, repairGroups, writeStep, brepText, kernelError } from './index.js';
 import { previewMesh } from './preview.js';
+import { loadOwn } from './own/index.js';
 import { hasFreeform, tryFacePath, faceAfterKnit } from './facePath.js';
 
-// warm: loading now, before any build is asked for
-let ready = false;
-const kernel = loadOcct().then((oc) => { ready = true; return oc; });
-kernel.catch(() => {});                           // a failed warm load is retried, with its status, by the build
+// warm: our own engine (knit/own: builder, checker and STEP writer, about 1.3 MB) loading now, before any build is
+// asked for; OCCT (about 50 MB) only when options.engine is 'occt', the test oracle
+let occt = null;
+const kernel = loadOwn();
+kernel.catch(() => {});                           // a failed warm load is retried by the build
+const loadEngine = async (engine, onStatus) => {
+  if (engine !== 'occt') return kernel.catch(() => loadOwn());
+  if (!occt) onStatus('Loading the geometry kernel (about 50 MB the first time, then cached)…');
+  occt ??= loadOcct({ onStatus });
+  await kernel.catch(() => null);                 // our checker too: the face path judges with it
+  return occt;
+};
 
 self.onmessage = async ({ data }) => {
   const { positions, labels, surfaces, options = {}, repair = false, bodies = null, names = null, oriented = false, part = 'Part' } = data;
   try {
     const onStatus = (text) => self.postMessage({ type: 'status', text });
-    if (!ready) onStatus('Still loading the geometry kernel (about 50 MB the first time, then cached)…');
-    const oc = await kernel.catch(() => loadOcct({ onStatus }));
+    const oc = await loadEngine(options.engine, onStatus);
     const onProgress = (p) => self.postMessage({ type: 'progress', ...p });
     if (repair) {
       self.postMessage({ type: 'status', text: 'Building the solid to find what fails…' });
@@ -118,7 +128,7 @@ self.onmessage = async ({ data }) => {
     self.postMessage({ type: 'done', step, report, preview }, buffers);
   } catch (err) {
     // the kernel's exceptions arrive as bare numbers: decoded, the studio can say what went wrong
-    const oc = ready ? await kernel.catch(() => null) : null;
+    const oc = occt ? await occt.catch(() => null) : null;
     self.postMessage({ type: 'error', message: kernelError(oc, err) });
   }
 };

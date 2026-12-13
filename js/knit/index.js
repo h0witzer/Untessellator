@@ -337,7 +337,7 @@ function solidsIn(oc, shape) {
 
 /** A name per solid of `shape` for one body's: its name, numbered when it came out as several solids. */
 function solidNames(oc, shape, [name]) {
-  const n = solidsIn(oc, shape).length;
+  const n = oc.own ? (shape ? oc.own.solidCount(oc, shape) : 0) : solidsIn(oc, shape).length;
   return n > 1 ? Array.from({ length: n }, (_, k) => `${name} ${k + 1}`) : [name];
 }
 
@@ -359,8 +359,10 @@ function knitBodies(oc, { positions, labels, surfaces, bodies, names, oriented, 
   let next = 0;
   for (const l of labels) next = Math.max(next, l + 1);
   let left = labels.length;
-  const builder = new oc.BRep_Builder(), comp = new oc.TopoDS_Compound();
-  builder.MakeCompound(comp);
+  // our own engine (knit/own): the bodies' records gathered into one, each body's solids named in its order
+  const own = oc.own ? [] : null;
+  const builder = own ? null : new oc.BRep_Builder(), comp = own ? null : new oc.TopoDS_Compound();
+  if (!own) builder.MakeCompound(comp);
   const rows = [], reports = [], solidNamesOut = [], areas = [];
   ids.forEach((id, i) => {
     const tris = trisOf.get(id), name = names?.[id] ?? `Body ${i + 1}`;
@@ -389,13 +391,19 @@ function knitBodies(oc, { positions, labels, surfaces, bodies, names, oriented, 
     left -= tris.length;
     reports.push(report);
     rows.push({ id, name, ...bodyRow(report) });
+    if (own) {
+      const n = solid ? oc.own.solidCount(oc, solid) : 0;
+      if (solid) own.push(solid);
+      for (let k = 0; k < n; k++) solidNamesOut.push(n > 1 ? `${name} ${k + 1}` : name);
+      return;
+    }
     const ss = solidsIn(oc, solid);
     if (!ss.length && solid) builder.Add(comp, solid);           // no solid (tier none): the best attempt, unnamed
     ss.forEach((sh, k) => { builder.Add(comp, sh); solidNamesOut.push(ss.length > 1 ? `${name} ${k + 1}` : name); });
   });
   const report = mergeReports(reports, rows, areas, trisOf, ids, labels);
   report.secs = Math.round((performance.now() - t0) / 100) / 10;
-  return { solid: comp, report, names: solidNamesOut };
+  return { solid: own ? oc.own.compound(oc, own) : comp, report, names: solidNamesOut };
 }
 
 /** knitBodies' report: the bodies' summed, report.tier the worst, report.bodies a line each. */

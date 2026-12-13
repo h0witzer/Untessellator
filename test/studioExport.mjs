@@ -16,7 +16,7 @@
  *                never-facets rung. The export check (exportDoubts) is passed over, as "Export anyway" does
  *
  * Usage:  node test/studioExport.mjs <out dir> <file.stl> [<file.stl> ...] [--repair] [--dump] [--no-mesh-repair]
- *                                    [--deadline 150] [--hard-stop 240]
+ *                                    [--deadline 150] [--hard-stop 240] [--engine own|occt]
  *
  * --repair: the one-shot flow when that export is not every face analytic: Repair (the worker's repair, every move
  * it keeps applied) and Export STEP again. The STEP is the second export unless it is worse than the first
@@ -48,6 +48,7 @@ const flag = (name, dflt) => { const i = args.indexOf(name); if (i < 0) return d
 const bool = (name) => { const i = args.indexOf(name); if (i < 0) return false; args.splice(i, 1); return true; };
 const DEADLINE = Number(flag('--deadline', '150'));    // studio.js EXPORT_DEADLINE_S
 const HARD_STOP = Number(flag('--hard-stop', '240'));  // studio.js EXPORT_HARD_STOP_S
+const ENGINE = flag('--engine', 'own');          // the worker's engine: our own (the default), or 'occt', the oracle
 const DUMP = bool('--dump');
 const REPAIR = bool('--repair');
 const MESH_REPAIR = !bool('--no-mesh-repair');
@@ -109,7 +110,8 @@ async function paintClient(positions) {
  * never-facets rung); onBody keeps each body the worker finished.
  */
 async function knitInWorker(payload, limitS = Infinity, onBody = null, onMove = null) {
-  const worker = await startWorker('../js/knit/worker.js', true);
+  const worker = await startWorker('../js/knit/worker.js', ENGINE);
+  payload = { ...payload, options: { ...payload.options, engine: ENGINE } };
   return new Promise((resolve, reject) => {
     let timer = null, interim = null, builds = 0;
     const finish = () => { clearTimeout(timer); worker.terminate(); };

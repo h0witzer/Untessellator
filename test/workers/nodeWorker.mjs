@@ -7,7 +7,7 @@
  *                 same calls on onnxruntime-node
  *   fetch file:   the model sidecars (ortModels) are fetched beside each model, and the harness's model URLs are
  *                 file: URLs, which Node's fetch does not read
- * workerData.kernel: the geometry kernel loads before the worker takes its first message, as the studio's warm export
+ * workerData.kernel ('own', our engine, or 'occt'): the engine loads before the worker takes its first message, as the studio's warm export
  * worker has it (studio.js warmKernel). {type: 'warm'} is posted once the worker is ready.
  */
 import { parentPort, workerData } from 'node:worker_threads';
@@ -38,6 +38,7 @@ globalThis.self = {
 };
 parentPort.on('message', (data) => handler?.({ data }));
 
-if (workerData.kernel) await (await import('../../js/knit/occt.js')).loadOcct();
+if (workerData.kernel === 'occt') await (await import('../../js/knit/occt.js')).loadOcct();
+else if (workerData.kernel) await (await import('../../js/knit/own/index.js')).loadOwn();
 await import(workerData.module);
 parentPort.postMessage({ type: 'warm' });

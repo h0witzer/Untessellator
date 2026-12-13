@@ -283,6 +283,10 @@ struct Solid<'a> {
     s: &'a SolidIn,
     vtx: HashMap<usize, usize>,
     edge: HashMap<usize, usize>,
+    /// faces with a fitted edge whose pcurves are written: a reader takes those as they are and lays the exact
+    /// edges' itself, so a seam it would lay could fall a period away from them (00000034_014's torus: v over 8.5
+    /// rad); such a face keeps its seam, with its pcurves
+    mixed: Vec<bool>,
 }
 
 impl<'a> Solid<'a> {
@@ -328,13 +332,22 @@ impl<'a> Solid<'a> {
             }
             _ => {
                 let c = e.curve.as_ref().ok_or_else(|| format!("edge {ei}: no curve"))?;
-                let c3 = curve(w, c, 3)?;
-                // a kept seam: its two pcurves on its one face, the first for its forward use (SEAM_CURVE)
-                let pcs: Vec<(usize, &CurveIn)> = match &e.seam {
-                    Some(sm) if sm.pcurves.len() == 2 && sm.face < surf.len() => sm.pcurves.iter().map(|pc| (sm.face, pc)).collect(),
-                    Some(_) => Vec::new(),
-                    None => e.pcurves.iter().filter(|p| p.face < surf.len()).map(|p| (p.face, &p.pc)).collect(),
-                };
+                curve(w, c, 3)?
+            }
+        };
+        let geom = {
+            let c3 = geom;
+            // a kept seam: its two pcurves on its one face, the first for its forward use (SEAM_CURVE); an exact
+            // seam only on a face that keeps it for its fitted edges' pcurves, an exact edge else none
+            let pcs: Vec<(usize, &CurveIn)> = match &e.seam {
+                Some(sm) if sm.pcurves.len() == 2 && sm.face < surf.len() && (e.exact.is_none() || self.mixed.get(sm.face).copied().unwrap_or(false)) => {
+                    sm.pcurves.iter().map(|pc| (sm.face, pc)).collect()
+                }
+                Some(_) => Vec::new(),
+                None if e.exact.is_some() => Vec::new(),
+                None => e.pcurves.iter().filter(|p| p.face < surf.len()).map(|p| (p.face, &p.pc)).collect(),
+            };
+            {
                 if opts.pcurves && !pcs.is_empty() {
                     let ctx2 = match w.ctx2 {
                         Some(c) => c,
@@ -414,7 +427,20 @@ fn solid(w: &mut W, s: &SolidIn, opts: &Options) -> Result<usize, String> {
         return Err(format!("an edge from vertex {} to {} of {}", e.v0, e.v1, s.points.len()));
     }
     let surf = s.faces.iter().enumerate().map(|(fi, f)| surface(w, &f.params).map_err(|e| format!("face {fi}: {e}"))).collect::<Result<Vec<_>, _>>()?;
-    let mut so = Solid { s, vtx: HashMap::new(), edge: HashMap::new() };
+    let mixed = s
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(fi, f)| {
+            opts.pcurves
+                && f.bounds.iter().any(|b| {
+                    b.edges.iter().any(|u| {
+                        s.edges.get(u.e).is_some_and(|e| e.exact.is_none() && e.seam.is_none() && e.pcurves.iter().any(|p| p.face == fi))
+                    })
+                })
+        })
+        .collect();
+    let mut so = Solid { s, vtx: HashMap::new(), edge: HashMap::new(), mixed };
     // each face, turned (a void's, facing out of the void) or as it is
     let mut face = |w: &mut W, fi: usize, turn: bool| -> Result<usize, String> {
         let f = s.faces.get(fi).ok_or_else(|| format!("no face {fi}"))?;
@@ -432,7 +458,7 @@ fn solid(w: &mut W, s: &SolidIn, opts: &Options) -> Result<usize, String> {
             // one whose leaving out would rejoin a hole across it: a reader puts its own seam through the band's
             // vertices, and one through a hole cuts the hole.
             let analytic = matches!(f.params, ParamsIn::Analytic { .. });
-            let fitted_seam = seams().any(|u| !analytic || s.edges[u.e].exact.is_none());
+            let fitted_seam = seams().any(|u| !analytic || s.edges[u.e].exact.is_none()) || so.mixed[fi];
             let cuts_hole = |rs: &[Ring]| rs.iter().any(|r| matches!(r, Ring::Edges(u) if winds(u, fi, &s.edges, per) == Some(false)));
             let (rs, split) = match (b.vertex, rings(b, fi, &s.edges)) {
                 (Some(v), _) => (vec![Ring::Vertex(v)], false),
@@ -560,6 +586,29 @@ mod tests {
         assert_eq!(f.matches("SEAM_CURVE(").count(), 1, "{f}");
         assert_eq!(f.matches("PCURVE(").count(), 2);
         assert_eq!(f.matches("GEOMETRIC_REPRESENTATION_CONTEXT(2)").count(), 1);
+    }
+
+    #[test]
+    fn exact_seam_stays_beside_written_pcurves() {
+        // the band with its top rim fitted (written with its pcurve): a reader would lay the exact seam's pcurves
+        // itself, where it likes, beside a pcurve it takes as written; the seam stays, a SEAM_CURVE of its two
+        let d = doc(r#"{"solids":[{"tolerance":1e-6,"points":[[1,0,0],[1,0,1]],
+            "faces":[{"params":{"analytic":{"type":"cylinder","C":[0,0,0],"z":[0,0,1],"x":[1,0,0],"R":1}},"sense":true,
+              "bounds":[{"outer":true,"edges":[{"e":0,"forward":true},{"e":2,"forward":true},{"e":1,"forward":false},{"e":2,"forward":false}]}]}],
+            "edges":[{"v0":0,"v1":0,"exact":{"circle":{"c":[0,0,0],"n":[0,0,1],"r":1,"x":[1,0,0]}}},
+                     {"v0":1,"v1":1,"curve":{"p":1,"knots":[0,0,0.25,0.5,0.75,1,1],"poles":[[1,0,1],[0,1,1],[-1,0,1],[0,-1,1],[1,0,1]]},
+                      "pcurves":[{"face":0,"pc":{"p":1,"knots":[0,0,1,1],"poles":[[0,1],[6.283185307179586,1]]}}]},
+                     {"v0":0,"v1":1,"exact":{"line":{"o":[1,0,0],"d":[0,0,1],"len":1}},
+                      "seam":{"face":0,"pcurves":[{"p":1,"knots":[0,0,1,1],"poles":[[6.283185307179586,0],[6.283185307179586,1]]},
+                                                  {"p":1,"knots":[0,0,1,1],"poles":[[0,0],[0,1]]}]}}]}]}"#);
+        let f = write(&d, &Options::default()).unwrap();
+        assert_eq!(f.matches("EDGE_LOOP(").count(), 1, "{f}");
+        assert_eq!(f.matches("SEAM_CURVE(").count(), 1, "{f}");
+        assert_eq!(f.matches("LINE(").count(), 1);
+        assert_eq!(f.matches("SURFACE_CURVE(").count(), 1);
+        // without pcurves a reader lays them all: the seam goes, as for an all-exact band
+        let f = write(&d, &Options { pcurves: false, ..Options::default() }).unwrap();
+        assert_eq!(f.matches("EDGE_LOOP(").count(), 2, "{f}");
     }
 
     // a band with a hole across its seam, as OCCT keeps it: one wire c1, s1, ha, s2, c2, s2', hb, s1'. Without the

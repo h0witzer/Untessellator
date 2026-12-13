@@ -1696,9 +1696,9 @@ async function exportStep({ checked = false } = {}) {
 }
 
 /**
- * A failure in words. The worker decodes OCCT's exceptions (knit/occt.js kernelError) into the exception's class and
- * message; the two a big part meets get plain words, and an undecoded one still arrives as a bare number (an exception
- * pointer, such as "24"). The report keeps the raw message.
+ * A failure in words. Our own engine's failures arrive as their messages; with OCCT the worker decodes its exceptions
+ * (knit/occt.js kernelError) into the exception's class and message, the two a big part meets get plain words, and an
+ * undecoded one still arrives as a bare number (an exception pointer, such as "24"). The report keeps the raw message.
  */
 const TOO_MANY_FACETS = /too many triangles for a faceted export: (\d+) \(the limit is (\d+)\)/;
 const failureText = (message) => {
@@ -2750,9 +2750,10 @@ const EXPORT_DEADLINE_S = 150;
 const EXPORT_HARD_STOP_S = 240;
 
 /**
- * The next export's or Repair's worker, its kernel already loading (js/knit/worker.js loads it as it starts, about
- * 50 MB the first time). Each worker does one build, since a build that throws can leave the kernel's memory
- * corrupt; a new one warms when a mesh opens and once the last is gone, so one kernel is in memory at a time.
+ * The next export's or Repair's worker, its engine already loading (js/knit/worker.js loads our own builder, checker
+ * and writer as it starts, about 1.3 MB of WebAssembly; OCCT, about 50 MB, only when asked for). Each worker does one
+ * build, so nothing a failed build leaves behind reaches the next; a new one warms when a mesh opens and once the last
+ * is gone, so one engine is in memory at a time.
  */
 let warmWorker = null;
 const KNIT_WORKER = new URL('../knit/worker.js', import.meta.url);

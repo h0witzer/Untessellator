@@ -33,8 +33,13 @@ export function loadBrep() {
     const bytes = url.protocol === 'file:'
       ? (await import('node:fs')).readFileSync(url)
       : new Uint8Array(await (await fetch(url)).arrayBuffer());
-    const { instance } = await WebAssembly.instantiate(bytes, { env: { brep_now: () => performance.now() } });
-    return (ready = wrap(instance.exports));
+    const imports = { env: { brep_now: () => performance.now() } };
+    const module = await WebAssembly.compile(bytes);
+    const instance = await WebAssembly.instantiate(module, imports);
+    // a panic in the module traps (a RuntimeError) and can leave its memory mid-change: the call reports it, and the
+    // next call gets a fresh instance of the same module
+    const cur = { x: instance.exports, reset: () => { cur.x = new WebAssembly.Instance(module, imports).exports; } };
+    return (ready = wrap(cur));
   })();
   return loading;
 }
@@ -57,14 +62,45 @@ export function brepDoc(solids, diag = null) {
 
 const TYPE = { plane: 'plane', cylinder: 'cylinder', cone: 'cone', sphere: 'sphere', torus: 'torus' };
 
-function wrap(x) {
+function wrap(cur) {
   const enc = new TextEncoder(), dec = new TextDecoder();
+  const trapped = (err) => err instanceof WebAssembly.RuntimeError;
+  const api = raw(cur, enc, dec);
+  return {
+    judge(doc, opts) {
+      try { return api.judge(doc, opts); } catch (err) {
+        if (!trapped(err)) throw err;
+        cur.reset();
+        globalThis.__brepTrap?.(doc, err);
+        return { report: { error: `the checker stopped (${err.message})` }, preview: null };
+      }
+    },
+    step(doc, opts) {
+      try { return api.step(doc, opts); } catch (err) {
+        if (!trapped(err)) throw err;
+        cur.reset();
+        globalThis.__brepTrap?.(doc, err);
+        throw new Error(`STEP writer stopped (${err.message})`);
+      }
+    },
+    distances(face, pts) {
+      try { return api.distances(face, pts); } catch (err) {
+        if (!trapped(err)) throw err;
+        cur.reset();
+        return null;
+      }
+    },
+  };
+}
+
+function raw(cur, enc, dec) {
   return {
     /**
      * The verdict on doc (brepDoc's). deflection: the preview's, as a part of the diagonal; budgetMs: a deadline
      * (report.stopped 'deadline' past it); mesh: keep the preview.
      */
     judge(doc, { deflection = 1e-3, budgetMs = 0, mesh = true } = {}) {
+      const x = cur.x;
       const bytes = enc.encode(JSON.stringify(doc));
       const p = x.brep_alloc(bytes.length);
       new Uint8Array(x.memory.buffer, p, bytes.length).set(bytes);
@@ -94,6 +130,7 @@ function wrap(x) {
      * the record can't be written.
      */
     step(doc, { pcurves = true } = {}) {
+      const x = cur.x;
       const bytes = enc.encode(JSON.stringify(doc));
       const p = x.brep_alloc(bytes.length);
       new Uint8Array(x.memory.buffer, p, bytes.length).set(bytes);
@@ -104,11 +141,12 @@ function wrap(x) {
         x.brep_free(p, bytes.length);
       }
       const text = dec.decode(new Uint8Array(x.memory.buffer, x.brep_report_ptr(), n));
-      if (!text.startsWith('ISO-10303-21;')) throw new Error(`STEP writer: ${JSON.parse(text).error}`);
+      if (!text.startsWith('ISO-10303-21;')) { globalThis.__stepFail?.(doc, text); throw new Error(`STEP writer: ${JSON.parse(text).error}`); }
       return text;
     },
     /** How far each point (x, y, z in turn) is from face's surface (the last judged solids; faces counted across them). */
     distances(face, pts) {
+      const x = cur.x;
       const n = pts.length / 3, bytes = pts.length * 8;
       const p = x.brep_alloc(bytes);
       new Float64Array(x.memory.buffer, p, pts.length).set(pts);

@@ -587,7 +587,7 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
   const judge = (stage) => {
     lastJudged = chosen();
     let w;
-    try { w = whole(); } catch { bump(info, 'progressive_exception'); return null; }
+    try { w = whole(); } catch (err) { bump(info, 'progressive_exception'); info.progressive_exception_at ??= String(err?.stack ?? err).slice(0, 400); return null; }
     debug?.(`whole build (${stage}): g ${JSON.stringify(w.g)} ${show(w.asGroups)}`);
     if (better(w.g, best.g)) best = { ...w, demoted: new Set(demote), variants: new Map(variantOf), splined: new Map(splined) };
     probs = w.probs;

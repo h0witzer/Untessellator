@@ -24,6 +24,9 @@ pub struct Doc {
     pub stamp: Option<String>,
     #[serde(default)]
     pub diag: Option<f64>,
+    /// how many problems the report lists (all are counted; default 200)
+    #[serde(default)]
+    pub max_problems: Option<usize>,
     pub solids: Vec<SolidIn>,
 }
 

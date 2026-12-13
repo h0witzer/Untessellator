@@ -19,6 +19,7 @@ const ANGLE = 0.12;
 
 /** Tessellate `shape` to within `deflection` (model units) and return its triangles and edges. */
 export function previewMesh(oc, shape, deflection) {
+  if (oc.own) return oc.own.previewMesh(oc, shape, deflection);
   new oc.BRepMesh_IncrementalMesh_2(shape, deflection, false, ANGLE, false).delete();
   const S = oc.GeomAbs_SurfaceType;
   const typeOf = new Map([[S.GeomAbs_Plane, 'plane'], [S.GeomAbs_Cylinder, 'cylinder'], [S.GeomAbs_Cone, 'cone'], [S.GeomAbs_Sphere, 'sphere'],

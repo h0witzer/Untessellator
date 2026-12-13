@@ -62,6 +62,7 @@ export function kernelError(oc, err) {
  * Without names, the plain writer, as before.
  */
 export function writeStep(oc, shape, { names = null, part = 'Part' } = {}) {
+  if (oc?.own) return oc.own.writeStep(oc, shape, { names, part });
   if (names) return writeNamed(oc, shape, names, part);
   const writer = new oc.STEPControl_Writer_1();
   const st = writer.Transfer(shape, oc.STEPControl_StepModelType.STEPControl_AsIs, true, new oc.Message_ProgressRange_1());
@@ -103,6 +104,7 @@ function writeNamed(oc, shape, names, part) {
 
 /** A shape as OCCT BRep text: how the export worker posts each finished body (knitSolid's onBody). */
 export function brepText(oc, shape) {
+  if (oc?.own) return oc.own.brepText(oc, shape);
   const path = `/tmp/body-${Date.now()}-${Math.random().toString(36).slice(2)}.brep`;
   oc.BRepTools.Write_3(shape, path, new oc.Message_ProgressRange_1());
   const text = oc.FS.readFile(path, { encoding: 'utf8' });
@@ -127,6 +129,7 @@ export function readStep(oc, text) {
 
 /** The shape BRep text holds (brepText's). */
 export function readBrep(oc, text) {
+  if (oc?.own) return oc.own.readBrep(oc, text);
   const path = `/tmp/body-${Date.now()}-${Math.random().toString(36).slice(2)}.brep`;
   oc.FS.writeFile(path, text);
   const shape = new oc.TopoDS_Shape();

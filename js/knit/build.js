@@ -108,8 +108,8 @@ function bsplineSurface(oc, p) {
   return new oc.Handle_Geom_Surface_2(new oc.Geom_BSplineSurface_1(P, ku, kv, mu, mv, p.pu ?? 3, p.pv ?? 3, !!p.periodicU, false));
 }
 
-const EXACT_EDGE_TOL = 1e-8;
-const CONTACT_TOL = 1e-7;
+export const EXACT_EDGE_TOL = 1e-8;
+export const CONTACT_TOL = 1e-7;
 /** Switches for experiments (test/knit.mjs): exact line / circle edges, contact loci, ssi's edges, exact pinches,
  * pcurves for spline edges, facets through the repair. */
 export const BUILD = { EXACT_EDGES: true, CONTACT: true, SSI: true, PINCH: true, PCURVES: true, FIX_FACETS: false, FACET_ARCS: true, ROUND_TRIP: true };
@@ -120,7 +120,7 @@ export const BUILD = { EXACT_EDGES: true, CONTACT: true, SSI: true, PINCH: true,
  * small bulge off it). A chord is no edge of the curved face, which covers it by tolerance, and that broke the
  * neighbours of facets in turn (each hybrid round demoted the curved faces beside the last one's facets).
  */
-function facetArc(q, p0, p1, [kind, prm], scaleLen, k = 6) {
+export function facetArc(q, p0, p1, [kind, prm], scaleLen, k = 6) {
   const n = unit(cross(sub(q[1], q[0]), sub(q[2], q[0])));
   const ch = sub(p1, p0);
   if (!(norm(ch) > 1e-9 * scaleLen) || !n.every(Number.isFinite)) return null;
@@ -154,7 +154,7 @@ function facetArc(q, p0, p1, [kind, prm], scaleLen, k = 6) {
  * bulges, not the angle it leaves a corner at: into a facet with a sharp corner it crossed the side there, and the
  * facet was invalid (00143363_15: one facet of a plane spoiled the hybrid build that was valid with chords).
  */
-function arcCrosses(cut, q, others, scaleLen) {
+export function arcCrosses(cut, q, others, scaleLen) {
   const p0 = cut[0], p1 = cut[cut.length - 1];
   const n = unit(cross(sub(q[1], q[0]), sub(q[2], q[0]))), e1 = unit(sub(p1, p0)), e2 = cross(n, e1);
   const at = (x) => { const w = sub(x, p0); return [dot(w, e1), dot(w, e2)]; };
@@ -222,7 +222,7 @@ function chainEdge(oc, pts, closed, v0, v1, out = null) {
  */
 export const SSI = { PAD: 0.05, FOLLOW: 1e-4, SAG: 0.05, CORNER: 1e-2 };
 
-function ssiArcs(mesh, surf, patchTris, info, cache = new Map()) {
+export function ssiArcs(mesh, surf, patchTris, info, cache = new Map()) {
   const ssi = ssiNow();
   if (!ssi) return () => null;
   const { V, T, diag } = mesh;
@@ -367,7 +367,7 @@ function ssiArcs(mesh, surf, patchTris, info, cache = new Map()) {
  */
 const PINCH_TOL = 1e-6;
 
-function tangentPinches(mesh, surfaces, { fb, chains }, pinchPos, info) {
+export function tangentPinches(mesh, surfaces, { fb, chains }, pinchPos, info) {
   const ck = (v, b) => v * BODY_STRIDE + b;
   const ends = new Map();                         // "face|corner" -> the neighbor across each chain end there
   for (const { a, b, path } of chains) {
@@ -427,7 +427,7 @@ function tangentPinches(mesh, surfaces, { fb, chains }, pinchPos, info) {
 /** Edge methods for a group in progressive recovery (repair.js): clean is BUILD's own (exact lines and circles,
  * contact loci, ssi's curves), plain drops the exact edges and contact loci, the mesh ones ssi's curves. */
 export const VARIANTS = ['plain', 'mesh_clean', 'mesh_plain'];
-const flagsOf = (v) => ({
+export const flagsOf = (v) => ({
   exact: BUILD.EXACT_EDGES && v !== 'plain' && v !== 'mesh_plain',
   contact: BUILD.CONTACT && v !== 'plain' && v !== 'mesh_plain',
   ssi: BUILD.SSI && v !== 'mesh_clean' && v !== 'mesh_plain',
@@ -474,6 +474,7 @@ export function bulgeVolume(mesh, surfaces, facets = new Set()) {
 }
 
 export function buildTopo(oc, mesh, surfaces, { facetLabels = null, only = null, variantOf = null, topo: topoIn = null, ssiCache = undefined } = {}) {
+  if (oc.own) return oc.own.buildTopo(oc, mesh, surfaces, { facetLabels, only, variantOf, topo: topoIn, ssiCache });
   const E = enumOf(oc);
   const { V, T, F, diag: scaleLen } = mesh;
   const info = {};
@@ -1058,6 +1059,7 @@ export function tooManyFacets(triangles) {
  * throws tooManyFacets at once rather than fill the kernel's memory.
  */
 export function buildPolyhedral(oc, mesh) {
+  if (oc.own) return oc.own.buildPolyhedral(oc, mesh);
   const { V, T } = mesh;
   if (T.length > FACETED_MAX_TRIANGLES) throw tooManyFacets(T.length);
   const builder = new oc.BRep_Builder();
@@ -1167,7 +1169,7 @@ function triangleDistance(p, a, b, c) {
 }
 
 /** Whether p is within OFF_MESH x diagonal of the mesh. */
-function nearMesh(mesh, p) {
+export function nearMesh(mesh, p) {
   const { h, cells, key } = meshGrid(mesh), { V, T } = mesh;
   const c = p.map((x) => Math.floor(x / h));
   for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) {
@@ -1238,7 +1240,7 @@ export function offMeshFaces(oc, shape, mesh) {
 }
 
 /** Whether p is within tol (at most OFF_MESH x diagonal) of the mesh. */
-function nearMeshWithin(mesh, p, tol) {
+export function nearMeshWithin(mesh, p, tol) {
   const { h, cells, key } = meshGrid(mesh), { V, T } = mesh;
   const c = p.map((x) => Math.floor(x / h));
   for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) {
@@ -1257,6 +1259,7 @@ function nearMeshWithin(mesh, p, tol) {
  * the mesh in their middles (median 0.007 mm) and up to 1 mm off along their edges, inside OFF_MESH's 2.9 mm.
  */
 export function strayFaces(oc, faceOf, labels, mesh, tol) {
+  if (oc.own) return oc.own.strayFaces(oc, faceOf, labels, mesh, tol);
   const E = enumOf(oc);
   const out = new Set();
   const off = (q) => { const x = [q.X(), q.Y(), q.Z()]; q.delete(); return !nearMeshWithin(mesh, x, Math.min(tol, OFF_MESH * mesh.diag)); };
@@ -1334,6 +1337,7 @@ function voidsOf(oc, builder, shells, oriented) {
 }
 
 export function score(oc, shape, mesh, { roundTrip = true, bulge = 0 } = {}) {
+  if (oc.own) return oc.own.score(oc, shape, mesh, { bulge });
   const E = enumOf(oc);
   const out = {};
   const m = new oc.TopTools_IndexedDataMapOfShapeListOfShape_1();
@@ -1529,6 +1533,7 @@ export const LOOP_AREA_RATIO = 1.25;   // a face this far from its patch's mesh 
  * though only one face here uses them (a region's edges to patches outside it).
  */
 export function patchProblems(oc, result, faceOf, labels, ratios, analyzers = null, { analyzer = null, boundary = null, offFaces = null } = {}) {
+  if (oc.own) return oc.own.patchProblems(oc, result, faceOf, labels, ratios, analyzers, { boundary, offFaces });
   const E = enumOf(oc);
   const tpp = performance.now();
   const ownMap = new oc.TopTools_IndexedMapOfShape_1();
@@ -1614,6 +1619,7 @@ export function patchProblems(oc, result, faceOf, labels, ratios, analyzers = nu
  * both sides are in the region. What a trial of a region is judged by; the part is still judged by a whole build.
  */
 export function regionProblems(oc, r, region) {
+  if (oc.own) return oc.own.regionProblems(oc, r, region);
   const E = enumOf(oc);
   const t = performance.now();
   const builder = new oc.BRep_Builder();
@@ -1652,6 +1658,7 @@ export function better(a, b) {
 export const TIDY = { SMALL_FACE: 8e-4 };
 
 export function tidy(oc, shape, mesh, info, { smallFaces = true, bulge = 0 } = {}) {
+  if (oc.own) return oc.own.tidy(oc, shape, mesh, info, { smallFaces, bulge });
   const E = enumOf(oc);
   const nFaces = (sh) => subShapes(oc, sh, E.FACE).length;
   const good = (sc) => sc.closed && sc.valid && sc.vol_err !== null && sc.vol_err < 0.01 && !sc.off_mesh;
