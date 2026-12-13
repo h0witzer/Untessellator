@@ -957,16 +957,50 @@ export function faceSolid(vertices, triangles, labels, { scale = null, tol = FIT
     // the seam's ends where the rims' own pcurves meet it (a fresh projection of the seam vertices can land on
     // another part of the surface, and the wire would not close)
     const wa = uvAt(A[0], f.gi, 0)[1], wb = uvAt(B[0], f.gi, 0)[1];
-    const m = 24, ts = Array.from({ length: m + 1 }, (_, j) => j / m);
-    const samples = ts.map((t, j) => (j === 0 ? va : j === m ? vb : S.eval(u0, wa + t * (wb - wa)).S));
-    const curve = fitCurve(samples, { ts, tol: absTol });
+    // on an analytic surface the seam is the closing line itself, u = u0 from one rim's seam vertex to the other's (a
+    // cylinder's or cone's generator, a sphere's meridian, a torus's tube circle), written as that line or circle when
+    // both vertices are on it, as every corner of only analytic faces is (put on the seam plane with its faces,
+    // above); a fitted seam lay up to the fit's tolerance off its own face (0.0024 mm on a torus, 00003189_003)
+    const exact = f.analytic ? seamLine(S, u0, va, vb, wa, wb) : null;
+    const m = exact ? 64 : 24, ts = Array.from({ length: m + 1 }, (_, j) => j / m);
+    const samples = exact ? ts.map(exact.sample) : ts.map((t, j) => (j === 0 ? va : j === m ? vb : S.eval(u0, wa + t * (wb - wa)).S));
+    const curve = fitCurve(samples, { ts, tol: exact ? EXACT_TOL : absTol });
     const line = (u) => ({ p: 1, knots: [0, 0, 1, 1], poles: [[u, wa], [u, wb]] });
     const seam = edges.length;
-    edges.push({ curve, v0: qa, v1: qb, seam: { face: f.gi, pcurves: [line(u1), line(u0)] } });
+    edges.push({ curve, v0: qa, v1: qb, seam: { face: f.gi, pcurves: [line(u1), line(u0)] }, ...(exact ? { exact: exact.exact, exactGap: exact.gap } : {}) });
     out[f.gi].bounds.push({ outer: true, edges: [...A.map((e) => ({ e: e.c, forward: !e.rev })), { e: seam, forward: true }, ...B.map((e) => ({ e: e.c, forward: !e.rev })), { e: seam, forward: false }] });
     loops.forEach((l, li) => { if (!at.has(li)) out[f.gi].bounds.push({ outer: false, edges: l.map((e) => ({ e: e.c, forward: !e.rev })) }); });
   }
   if (problems.length) return stop();
+  // an analytic face's seam from va to vb on u = u0 (v from wa toward wb): { exact, sample, gap } when both vertices
+  // are on that line within EXACT_TOL, else null (a corner a fitted face shares is not moved onto the analytic
+  // surfaces, and the seam then stays the curve through them)
+  function seamLine(S, u0, va, vb, wa, wb) {
+    const [vA, vB] = [[va, wa], [vb, wb]].map(([x, w]) => S.closest(x, [u0, w]).v);
+    if (len(sub(S.eval(u0, vA).S, va)) > EXACT_TOL || len(sub(S.eval(u0, vB).S, vb)) > EXACT_TOL) return null;
+    let exact, sample;
+    if (S.type === 'cylinder' || S.type === 'cone') {
+      const d = sub(vb, va), L = len(d);
+      if (!(L > EXACT_TOL)) return null;
+      exact = { line: { o: va, d: unit3(d), len: L } };
+      sample = (t) => add3(va, scale3(d, t));
+    } else if (S.type === 'sphere' || S.type === 'torus') {
+      // the circle about the tube's (the sphere's) centre in the plane of the axis and u = u0's direction e, run the
+      // way v runs from wa to wb: its normal e x z (v rising) or z x e
+      const e = add3(scale3(S.x, Math.cos(u0)), scale3(S.y, Math.sin(u0)));
+      const c = S.type === 'torus' ? add3(S.C, scale3(e, S.R)) : S.C, r = S.type === 'torus' ? S.r : S.R;
+      const n = scale3(cross(e, S.z), vB > vA ? 1 : -1), x = unit3(sub(va, c)), y = cross(n, x);
+      const xb = sub(vb, c);
+      let span = Math.atan2(dot(xb, y), dot(xb, x));
+      if (span <= 0) span += 2 * Math.PI;
+      exact = { circle: { c, n, r, x } };
+      sample = (t) => add3(c, add3(scale3(x, r * Math.cos(t * span)), scale3(y, r * Math.sin(t * span))));
+    } else return null;
+    // its own distance from the seam line (the line or circle as written, between its vertices: the right way round)
+    let gap = 0;
+    for (let j = 0; j <= 32; j++) { const t = j / 32, p = sample(t); gap = Math.max(gap, len(sub(S.eval(u0, vA + t * (vB - vA)).S, p))); }
+    return gap <= EXACT_TOL ? { exact, sample, gap } : null;
+  }
   // the loosest edges: each edge's worst distance from either face's surface, with the faces it joins
   const loose = edges.filter((e) => e.pcurves?.length).map((e) => ({ tol: Math.max(...e.pcurves.map((p) => p.tol)) / diag,
     faces: e.pcurves.map((p) => faces[p.face].g.label), on: e.pcurves.map((p) => (faces[p.face].analytic ? faces[p.face].S.type : `fit (${faces[p.face].info.param})`)) }));
