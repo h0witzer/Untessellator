@@ -56,6 +56,57 @@ function inliersByLabel(mesh, surfaces, cfg) {
   return out;
 }
 
+const ABSORBABLE = new Set(['plane', 'cylinder', 'cone', 'sphere', 'torus']);
+
+/**
+ * One surface painted as two groups: a group whose points lie on a larger adjacent group's surface as closely as on
+ * its own fit, to the vertices' own precision (FLOAT x diagonal: single-precision coordinates), is on that surface and
+ * takes it; the builder then makes them one face (own/build.js mergeSameDomain). (Not the fits' noise: auto-paint's
+ * loose fits on an exact mesh put that at 3.6e-4 x diagonal on 00002146_016, and ten times it took 22 groups, torus
+ * fillets fitted to 5e-5 among them, onto planes 3.3e-3 away.)
+ * The data can't tell the two apart, and two near-coincident fits meet in no curve of theirs: a 27-triangle strip of a
+ * ring's torus, fitted tilted 0.018 rad, met it 0.7 mm off it (00004020_016), and a cone of half angle 0.017 beside the
+ * cylinder it is part of had no edge with it (00009079_017). A group never takes a surface it lies on worse than on its
+ * own (an exact plane beside a loose cylinder keeps its plane), and the larger group keeps its own; largest first, so a
+ * neighbour's surface is final (its own, or one it took) when a smaller group looks at it. Analytic groups.
+ */
+export function absorbCoincident(mesh, surfaces) {
+  const P = pointsByLabel(mesh), own = new Map();
+  const slack = AXES.FLOAT * mesh.diag;
+  for (const [g, pts] of P) {
+    const s = surfaces.get(g);
+    if (!s || !s[1] || !ABSORBABLE.has(s[0])) continue;
+    own.set(g, maxDev(s[0], s[1], pts));
+  }
+  // groups sharing a mesh edge
+  const nb = new Map(), seen = new Map(), N = mesh.V.length;
+  for (let t = 0; t < mesh.T.length; t++) {
+    const g = mesh.F[t], tri = mesh.T[t];
+    for (let k = 0; k < 3; k++) {
+      const a = tri[k], b = tri[(k + 1) % 3], key = Math.min(a, b) * N + Math.max(a, b), h = seen.get(key);
+      if (h === undefined) { seen.set(key, g); continue; }
+      if (h === g) continue;
+      (nb.get(g) ?? nb.set(g, new Set()).get(g)).add(h);
+      (nb.get(h) ?? nb.set(h, new Set()).get(h)).add(g);
+    }
+  }
+  const out = new Map(surfaces), took = new Map();
+  const order = [...own.keys()].sort((a, b) => P.get(b).length - P.get(a).length || a - b);
+  for (const a of order) {
+    const bar = Math.max(own.get(a), slack);
+    let best = null;
+    for (const b of nb.get(a) ?? []) {
+      if (!own.has(b) || P.get(b).length <= P.get(a).length) continue;
+      const s = out.get(b);
+      let ok = true;
+      for (const x of P.get(a)) if (Math.abs(distNormal(s[0], s[1], x)[0]) > bar) { ok = false; break; }
+      if (ok && (best === null || P.get(b).length > P.get(best).length)) best = b;
+    }
+    if (best !== null) { out.set(a, out.get(best)); took.set(a, took.get(best) ?? best); }
+  }
+  return { surfaces: out, absorbed: took };
+}
+
 /** Unique vertex positions of every label's triangles. */
 function pointsByLabel(mesh) {
   const seen = new Map();

@@ -417,6 +417,11 @@ export function buildTopo(eng, mesh, surfaces, { facetLabels = null, only = null
 
   // a B-spline fit that stops short of its edges: extended past them (the same surface inside, continued outside)
   for (const fc of faces) if (fc.kind === 'bspline') extendToEdges(fc, edges, scaleLen, info);
+  // adjacent faces on one surface are one face (a surface painted as several groups): their edges between them are
+  // no curve of two surfaces (two coaxial tori "meet" in a circle round the axis wherever the paint put the edge:
+  // 00004020_016's ring of ten strips), so they go before seams, with build.js tidy's tolerances
+  const nMerged = mergeSameDomain(points, edges, faces, 1e-7 * scaleLen, 1e-9, scaleLen);
+  if (nMerged) bump(info, 'merged_same_surface', nMerged);
   // the record's inputs as they are before seams split edges: tidy (unify) assembles merged faces from them again
   const pre = { points: points.slice(), edges: edges.map((e) => ({ ...e })), faces: faces.map((f) => ({ ...f, loops: f.loops.map((l) => l.map((u) => ({ ...u }))) })), scaleLen };
   const shape = assemble(mesh, { points, edges, faces, info, scaleLen, surfaces: surf });
@@ -425,7 +430,7 @@ export function buildTopo(eng, mesh, surfaces, { facetLabels = null, only = null
   shape._patchArea = new Map();
   for (const [g, tris] of patchTris) { let A = 0; for (const t of tris) A += mesh.area[t]; shape._patchArea.set(g, A); }
   const faceOf = new Map();
-  shape.faces.forEach((fc, i) => { if (!fc.dropped) faceOf.set(fc.label, i); });
+  shape.faces.forEach((fc, i) => { if (!fc.dropped) for (const g of fc.labels ?? [fc.label]) faceOf.set(g, i); });
   Object.defineProperty(faceOf, '_shape', { value: shape });
   const boundaryEdges = new Set();
   if (only) shape.edges.forEach((e, i) => { if (e.bound) boundaryEdges.add(i); });
@@ -477,7 +482,25 @@ function assemble(mesh, { points, edges, faces, info, scaleLen }) {
   const absTol = 1e-9 * scaleLen;           // EXACT: an exact edge's or seam's points on its surface within this
   // seams: every face whose surface closes round
   for (const f of faces) if (!f.natural && (f.periodic || (f.kind === 'torus'))) {
-    try { seamFace(f, { points, edges, faces, info, scaleLen }); } catch (err) { f.failed = `seam: ${String(err?.message ?? err).slice(0, 100)}`; bump(info, 'seam_failed'); }
+    // the rule for rims and holes first; where it fails, undone and the general composition; where that fails too,
+    // the first rule's failure as it was (its splits kept, the face dropped)
+    const sctx = { points, edges, faces, info, scaleLen };
+    let mark = checkpoint(f, sctx), why = null;
+    try { seamFace(f, sctx); } catch (err) { why = String(err?.message ?? err).slice(0, 100); }
+    if (!why) { sctx.journal = null; continue; }
+    rollback(mark, f, sctx);
+    mark = checkpoint(f, sctx);
+    try {
+      composeSeams(f, sctx);
+      sctx.journal = null;
+      bump(info, 'seams_composed');
+      continue;
+    } catch (err) {
+      rollback(mark, f, sctx);
+      bump(info, 'compose_failed');
+      (info.compose_why ??= []).length < 8 && info.compose_why.push(`${f.label} ${f.kind}: ${String(err?.message ?? err).slice(0, 80)}`);
+    }
+    try { seamFace(f, sctx); } catch (err) { f.failed = `seam: ${String(err?.message ?? err).slice(0, 100)}`; bump(info, 'seam_failed'); }
   }
   // pcurves: each edge on each face that needs one (no plane needs one for an exact edge: a reader projects it)
   const pcs = edges.map(() => []);
@@ -519,7 +542,7 @@ function assemble(mesh, { points, edges, faces, info, scaleLen }) {
   vFaces.forEach((fs, v) => { for (const fi of fs) { const r = nearestOn(faces[fi].S, points[v]); gap(fi, norm(sub(r.S, points[v]))); } });
   // the record (faces that failed are left out: their labels go missing, which the repair reads)
   const outFaces = faces.map((f) => ({
-    label: f.label, kind: f.kind, dropped: !!f.failed, why: f.failed ?? null, facet: f.facet,
+    label: f.label, labels: f.labels, kind: f.kind, dropped: !!f.failed, why: f.failed ?? null, facet: f.facet,
     params: f.kind === 'bspline' ? { poles: f.params.poles, tu: f.params.tu, tv: f.params.tv, pu: f.params.pu ?? 3, pv: f.params.pv ?? 3 } : f.S.stepParams(),
     sense: f.sense,
     bounds: f.bounds ?? f.loops.map((l, li) => ({ outer: li === outerOf(f, l, f.loops, pcs, edges), edges: l.map((u) => ({ e: u.e, forward: !u.rev })) })),
@@ -573,13 +596,18 @@ function outerOf(f, loop, loops, pcs, edges) {
 function pcurveOn(f, e, scaleLen) {
   const S = f.S, periodicU = f.periodic, P = f.period[0] || TAU, Pv = f.period[1] || TAU;
   const base = e.kind === 'spline' ? cubic(e.curve).knots : [0, 0, 0, 0, 1, 1, 1, 1];
+  // the edge's points and the surface's own distance from them, by parameter: a finer split samples them again
+  // (j / m and 2j / 2m are one double)
+  const pt = new Map(), ownAt = new Map();
+  const ptAt = (t) => { let x = pt.get(t); if (!x) pt.set(t, (x = at(e, t))); return x; };
+  const ownOf = (t) => { let d = ownAt.get(t); if (d === undefined) { const x = ptAt(t); ownAt.set(t, (d = norm(sub(nearestOn(S, x).S, x)))); } return d; };
   let best = null;
   for (const split of [1, 2, 4, 8, 16]) {
     const knots = refine(base, e.kind === 'spline' ? split : 8 * split), spans = new Set(knots).size - 1, m = Math.max(24, 8 * spans);
     const ts = Array.from({ length: m + 1 }, (_, j) => j / m), uv = [];
     let prev = null, guess = null;
     for (const t of ts) {
-      const x = at(e, t);
+      const x = ptAt(t);
       // (the guess is the last point as the surface gave it: unwrapped, it can lie outside the domain, where a
       // B-spline's polynomial runs on rather than round, and Newton set off from there finds a side of the domain)
       const r = nearestOn(S, x, guess);
@@ -615,10 +643,10 @@ function pcurveOn(f, e, scaleLen) {
     }
     const pc = fitCurve(uv, { ts, knots });
     let tol = 0;
-    for (const t of ts) tol = Math.max(tol, norm(sub(S.eval(...curveAt(pc, t)[0]).S, at(e, t))));
+    for (const t of ts) tol = Math.max(tol, norm(sub(S.eval(...curveAt(pc, t)[0]).S, ptAt(t))));
     // the surface's own distance from the edge is no pcurve error: what is left past it is
     let own = 0;
-    for (const t of ts) { const x = at(e, t); own = Math.max(own, norm(sub(nearestOn(S, x).S, x))); }
+    for (const t of ts) own = Math.max(own, ownOf(t));
     if (!best || tol < best.tol) best = { pc: { p: 3, knots: pc.knots, poles: pc.poles }, tol };
     if (best.tol <= own + 1e-9 * scaleLen) break;
   }
@@ -837,6 +865,9 @@ function splitEdge(ei, t, ctx) {
   const { points, edges, faces } = ctx;
   const e = edges[ei], X = at(e, t), q = points.length;
   if (t <= 1e-9 || t >= 1 - 1e-9) return t <= 1e-9 ? e.v0 : e.v1;
+  // (a seam tried and undone: what this changes, for rollback)
+  const J = ctx.journal;
+  if (J) J.push({ ei, prev: { ...e } });
   points.push(X);
   // a ring restarted at X keeps one edge, which only a loop holding it alone can take: a ring another face walks as
   // part of a longer loop (a hole's rim touching the outer boundary at its vertex) is split in two there instead
@@ -878,10 +909,14 @@ function splitEdge(ei, t, ctx) {
   edges.push({ ...e, ...second, v0: q, v1: e.v1, closed: false });
   Object.assign(e, first, { v1: q });
   // every loop using ei now uses ei then ej (forward), or ej then ei (reversed)
-  for (const fc of faces) for (const l of fc.loops) for (let i = 0; i < l.length; i++) {
-    if (l[i].e !== ei) continue;
-    l.splice(i, 1, ...(l[i].rev ? [{ e: ej, rev: true }, { e: ei, rev: true }] : [{ e: ei, rev: false }, { e: ej, rev: false }]));
-    i++;
+  for (const fc of faces) for (const l of fc.loops) {
+    let saved = false;
+    for (let i = 0; i < l.length; i++) {
+      if (l[i].e !== ei) continue;
+      if (J && !saved) { J.push({ loop: l, prev: l.slice() }); saved = true; }
+      l.splice(i, 1, ...(l[i].rev ? [{ e: ej, rev: true }, { e: ei, rev: true }] : [{ e: ei, rev: false }, { e: ej, rev: false }]));
+      i++;
+    }
   }
   return q;
 }
@@ -1030,6 +1065,354 @@ function closeOver(f, rims, at0, k, ctx, cuts = []) {
   const rest = f.loops.filter((_, li) => !rims.includes(li) && !holes.some((hh) => hh.li === li));
   f.loops = [loop, ...rest];
   f._outer = 0;
+}
+
+// ── the general seam ────────────────────────────────────────────────────────────────────────────────────────────
+
+
+/** What a seam try may change on face f and the shared edges: undone by rollback (splitEdge journals its changes). */
+function checkpoint(f, ctx) {
+  ctx.journal = [];
+  const S = f.S;
+  return { nE: ctx.edges.length, nP: ctx.points.length, loops: f.loops, window: f.window, vWindow: f.vWindow, outer: f._outer,
+    S, params: f.params, frame: f.analytic ? { x: S.x, y: S.y, z: S.z, vRef: S.vRef } : null };
+}
+
+function rollback(m, f, ctx) {
+  const J = ctx.journal ?? [];
+  for (let i = J.length - 1; i >= 0; i--) {
+    const j = J[i];
+    if (j.loop) j.loop.splice(0, j.loop.length, ...j.prev);
+    else ctx.edges[j.ei] = j.prev;
+  }
+  ctx.edges.length = m.nE;
+  ctx.points.length = m.nP;
+  f.loops = m.loops; f.window = m.window; f.vWindow = m.vWindow; f._outer = m.outer;
+  f.S = m.S; f.params = m.params;
+  if (m.frame) Object.assign(f.S, m.frame);
+  ctx.journal = null;
+}
+
+/**
+ * The general seam, for a face whose loops seamFace cannot join (a loop round twice, a torus face round both ways,
+ * a hole or a face longer than a turn): the window placed where the loops cross the surface's closing lines fewest
+ * times (then with the most room from their corners), each loop cut where it crosses them (its edges split there),
+ * each piece laid in the window's cell of the parameters, and the cell's region composed: from each piece's end along
+ * the cell's side, the region on the left, to the next piece's start. The sides walked are seam edges (the closing
+ * line's 3D curve, a pcurve on each side of the cell, used once from each side); a sphere's pole or a cone's apex
+ * side is walked over at its point; a side that runs on (a cylinder's ends) bounds nothing, so a walk onto it fails.
+ * The composed loop going round the region (positive area in the face's sense) is the outer one, the rest its holes;
+ * none going round (the cell less holes): the cell's whole boundary is the outer loop, where every side closes.
+ */
+function composeSeams(f, ctx) {
+  const { points, edges, scaleLen } = ctx;
+  const per = [!!f.periodic, !!f.S.periodicV];
+  if (!per[0]) throw new Error('a face closing round in v only');
+  for (const k of [0, 1]) if (per[k]) placeSeam(f, k, ctx);
+  const S = f.S, EXACT = 1e-9 * scaleLen, sigma = f.sense ? 1 : -1;
+  const lo = [f.window[0], per[1] ? f.vWindow[0] : 0], P = [f.period[0], per[1] ? f.period[1] : 0];
+  // every loop cut where it crosses a closing line: the crossings found on each coordinate's trace, the edges split
+  const events = [];
+  f.loops.forEach((l, li) => {
+    for (const k of [0, 1]) {
+      if (!per[k]) continue;
+      const tr = trace(f, l, edges, scaleLen, k);
+      for (const i of crossings(tr, lo[k])) events.push(crossingParam(f, li, tr, k, i, ctx));
+    }
+  });
+  const cuts = splitAll(events, ctx);
+  // the pieces, each in the cell: [u, v] samples shifted by whole periods, ends on the cell's sides
+  const start = (u) => (u.rev ? edges[u.e].v1 : edges[u.e].v0), end = (u) => (u.rev ? edges[u.e].v0 : edges[u.e].v1);
+  const pieces = [], closedLoops = [];
+  let vMin = Infinity, vMax = -Infinity;
+  for (const loop0 of f.loops) {
+    const at0 = loop0.findIndex((u) => cuts.has(start(u)));
+    const loop = at0 > 0 ? loop0.slice(at0).concat(loop0.slice(0, at0)) : loop0.slice();
+    const tr = trace2(f, loop, edges, scaleLen, per);
+    for (const q of tr.seq) { vMin = Math.min(vMin, q.c[1]); vMax = Math.max(vMax, q.c[1]); }
+    const shift = (c, mid) => c.map((x, k) => (per[k] ? x - Math.floor((mid[k] - lo[k]) / P[k]) * P[k] : x));
+    if (at0 < 0) {
+      // no crossing: the loop as it is, moved into the cell
+      const mid = tr.seq[0].c;
+      closedLoops.push({ uses: loop, uv: tr.seq.map((q) => shift(q.c, mid)) });
+      continue;
+    }
+    const cutAt = [];
+    loop.forEach((u, i) => { if (cuts.has(start(u))) cutAt.push(i); });
+    for (let m = 0; m < cutAt.length; m++) {
+      const i0 = cutAt[m], i1 = m + 1 < cutAt.length ? cutAt[m + 1] : loop.length;
+      const s0 = tr.ends[i0], s1 = i1 < loop.length ? tr.ends[i1] : tr.seq.length;
+      const smp = tr.seq.slice(s0, s1).map((q) => q.c);
+      // the end: the next piece's first point, or the loop's first one a turn on
+      const last = smp[smp.length - 1], qe = end(loop[i1 - 1]);
+      const re = S.closest(points[qe], last);
+      const ce = [re.u, re.v];
+      for (const k of [0, 1]) if (per[k]) { while (ce[k] - last[k] > P[k] / 2) ce[k] -= P[k]; while (last[k] - ce[k] > P[k] / 2) ce[k] += P[k]; }
+      const mid = smp.length > 1 ? smp[Math.floor(smp.length / 2)] : [(smp[0][0] + ce[0]) / 2, (smp[0][1] + ce[1]) / 2];
+      const uv = [...smp, ce].map((c) => shift(c, mid));
+      pieces.push({ uses: loop.slice(i0, i1), uv, q0: start(loop[i0]), q1: qe });
+    }
+  }
+  // the cell's sides: u periodic (left, right: the u seam); v a torus's seam, a sphere's poles, a cone's apex, else
+  // running on
+  let vb, vt, bottom, top;
+  if (per[1]) { vb = lo[1]; vt = lo[1] + P[1]; bottom = top = 'seam'; }
+  else if (f.kind === 'sphere') { vb = -Math.PI / 2; vt = Math.PI / 2; bottom = top = 'pole'; }
+  else if (f.kind === 'cone' && Math.abs(S.tanA) > 0) {
+    const va = -S.R / S.tanA;
+    if (va <= vMin) { vb = va; vt = vMax + 1; bottom = 'pole'; top = 'open'; } else { vb = vMin - 1; vt = va; bottom = 'open'; top = 'pole'; }
+  } else { vb = vMin - 1; vt = vMax + 1; bottom = top = 'open'; }
+  const W = P[0], H = vt - vb, L = 2 * W + 2 * H, uLo = lo[0], uHi = lo[0] + W;
+  const sideOf = (c) => {
+    const eu = 1e-6 * W, ev = 1e-6 * (per[1] ? P[1] : 1);
+    const at = [];
+    if (Math.abs(c[0] - uLo) <= eu) at.push(3);
+    if (Math.abs(c[0] - uHi) <= eu) at.push(1);
+    if (per[1] && Math.abs(c[1] - vb) <= ev) at.push(0);
+    if (per[1] && Math.abs(c[1] - vt) <= ev) at.push(2);
+    if (at.length !== 1) throw new Error(at.length ? 'a loop crosses at a corner of the cell' : `a piece ends inside the cell (${c.map((x) => x.toFixed(6))} in u ${uLo.toFixed(6)}..${uHi.toFixed(6)})`);
+    return at[0];
+  };
+  // the perimeter coordinate, anticlockwise from the bottom-left corner
+  const sOf = (c, side) => (side === 0 ? c[0] - uLo : side === 1 ? W + (c[1] - vb) : side === 2 ? W + H + (uHi - c[0]) : 2 * W + H + (vt - c[1]));
+  const cornerS = [0, W, W + H, 2 * W + H];
+  const cornerUV = [[uLo, vb], [uHi, vb], [uHi, vt], [uLo, vt]];
+  const sideType = [bottom, 'seam', top, 'seam'];
+  for (const pc of pieces) {
+    pc.side0 = sideOf(pc.uv[0]); pc.side1 = sideOf(pc.uv[pc.uv.length - 1]);
+    pc.s0 = sOf(pc.uv[0], pc.side0); pc.s1 = sOf(pc.uv[pc.uv.length - 1], pc.side1);
+  }
+  // corner vertices: a torus's four corners are one point; a sphere's are its poles; a cone's, its apex
+  const cornerV = new Map();
+  const cornerVertex = (ci) => {
+    const key = per[1] ? 'all' : ci < 2 ? 'bottom' : 'top';
+    if (!cornerV.has(key)) { cornerV.set(key, points.length); points.push(S.eval(cornerUV[ci][0], cornerUV[ci][1]).S); }
+    return cornerV.get(key);
+  };
+  // seam edges by side and interval: each walked once from each side
+  const seams = new Map();
+  const iso = (k, c, w0, w1) => ({ p: 1, knots: [0, 0, 1, 1], poles: k === 0 ? [[c, w0], [c, w1]] : [[w0, c], [w1, c]] });
+  const seamUse = (side, qa, wa, qb, wb) => {
+    const k = side === 1 || side === 3 ? 0 : 1;
+    const cX = side === 1 ? uHi : side === 3 ? uLo : side === 2 ? vt : vb, cO = side === 1 ? uLo : side === 3 ? uHi : side === 2 ? vb : vt;
+    const key = `${k}:${Math.min(wa, wb).toFixed(9)}:${Math.max(wa, wb).toFixed(9)}`;
+    const had = seams.get(key);
+    if (had) {
+      if (had.side === side || had.uses >= 2) throw new Error('a seam walked twice from one side');
+      had.uses++;
+      return { e: had.e, rev: true };
+    }
+    const rec = isoCurve(f, k, k === 0 ? uLo : vb, wa, wb, points[qa], points[qb], EXACT);
+    const se = edges.length;
+    edges.push({ ...rec, v0: qa, v1: qb, closed: false, seamOf: f, seam: { pcurves: [iso(k, cX, wa, wb), iso(k, cO, wa, wb)] }, a: f.label, b: f.label, bound: false });
+    seams.set(key, { e: se, side, uses: 1 });
+    return { e: se, rev: false };
+  };
+  // the run along the cell's sides from (s0, q0) to (s1, q1), the way the region keeps on the left
+  const run = (s0, q0, c0, s1, q1, c1) => {
+    const uses = [], poly = [];
+    let d = sigma > 0 ? s1 - s0 : s0 - s1;
+    d = ((d % L) + L) % L;
+    if (d < 1e-12 * L) return { uses, poly };
+    // the corners passed, in order
+    const stops = [{ q: q0, c: c0, s: s0 }];
+    for (let j = 0; j < 4; j++) {
+      const sc = cornerS[sigma > 0 ? j : (4 - j) % 4];
+      const dj = ((((sigma > 0 ? sc - s0 : s0 - sc) % L) + L) % L);
+      if (dj > 1e-12 * L && dj < d - 1e-12 * L) stops.push({ corner: sigma > 0 ? j : (4 - j) % 4, dj });
+    }
+    stops.sort((a, b) => (a.dj ?? -1) - (b.dj ?? -1));
+    stops.push({ q: q1, c: c1, s: s1, dj: d });
+    for (const st of stops) if (st.corner !== undefined) { st.q = cornerVertex(st.corner); st.c = cornerUV[st.corner]; }
+    for (let i = 0; i + 1 < stops.length; i++) {
+      const A = stops[i], B = stops[i + 1];
+      poly.push(A.c);
+      // the side both lie on
+      const sides = [0, 1, 2, 3].filter((sd) => onSide(A.c, sd) && onSide(B.c, sd));
+      if (sides.length !== 1) throw new Error('a run off the cell\'s sides');
+      const sd = sides[0], type = sideType[sd];
+      if (type === 'open') throw new Error(`the region runs off the ${f.kind} (no side to close it)`);
+      if (type === 'pole') continue;
+      const k = sd === 1 || sd === 3 ? 0 : 1;
+      const wa = k === 0 ? A.c[1] : A.c[0], wb = k === 0 ? B.c[1] : B.c[0];
+      if (Math.abs(wb - wa) <= 1e-12 * (k === 0 ? Math.max(H, 1) : W) && A.q === B.q) continue;
+      uses.push(seamUse(sd, A.q, wa, B.q, wb));
+    }
+    return { uses, poly };
+  };
+  const onSide = (c, sd) => {
+    const eu = 1e-6 * W, ev = 1e-6 * Math.max(H, 1e-9);
+    return sd === 0 ? Math.abs(c[1] - vb) <= ev : sd === 1 ? Math.abs(c[0] - uHi) <= eu : sd === 2 ? Math.abs(c[1] - vt) <= ev : Math.abs(c[0] - uLo) <= eu;
+  };
+  // the walk
+  const used = new Set(), composed = [];
+  const nextStart = (s) => {
+    let best = -1, bd = Infinity;
+    pieces.forEach((pc, i) => {
+      let d = sigma > 0 ? pc.s0 - s : s - pc.s0;
+      d = ((d % L) + L) % L;
+      if (d < bd) { bd = d; best = i; }
+    });
+    return best;
+  };
+  for (let i0 = 0; i0 < pieces.length; i0++) {
+    if (used.has(i0)) continue;
+    const uses = [], poly = [];
+    let i = i0;
+    for (let guard = 0; guard <= pieces.length; guard++) {
+      used.add(i);
+      const pc = pieces[i];
+      uses.push(...pc.uses);
+      poly.push(...pc.uv.slice(0, -1));
+      const j = nextStart(pc.s1);
+      if (j < 0) throw new Error('no piece to go on to');
+      const r = run(pc.s1, pc.q1, pc.uv[pc.uv.length - 1], pieces[j].s0, pieces[j].q0, pieces[j].uv[0]);
+      uses.push(...r.uses); poly.push(...r.poly);
+      if (j === i0) break;
+      if (used.has(j)) throw new Error('the loops cross in the parameter cell');
+      i = j;
+    }
+    composed.push({ uses, uv: poly });
+  }
+  for (const cl of closedLoops) composed.push({ uses: cl.uses, uv: cl.uv });
+  for (const [, sm] of seams) if (sm.uses !== 2) throw new Error('a seam walked from one side only');
+  const area = (uv) => { let a = 0; for (let i = 0; i < uv.length; i++) { const p = uv[i], q = uv[(i + 1) % uv.length]; a += p[0] * q[1] - p[1] * q[0]; } return a / 2; };
+  const outers = composed.filter((c) => sigma * area(c.uv) > 0), holes = composed.filter((c) => !(sigma * area(c.uv) > 0));
+  if (outers.length > 1) throw new Error(`the face falls apart in its parameter cell (${outers.length} regions)`);
+  let outer = outers[0];
+  if (!outer) {
+    // the cell less holes: its whole boundary, where every side closes
+    if (sideType.includes('open')) throw new Error(`holes only, on a ${f.kind} that runs on`);
+    const c0 = cornerVertex(0);
+    const r = sigma > 0 ? run(0, c0, cornerUV[0], L - 1e-9 * L, c0, cornerUV[0]) : run(0, c0, cornerUV[0], 1e-9 * L, c0, cornerUV[0]);
+    outer = { uses: r.uses, uv: r.poly };
+    for (const [, sm] of seams) if (sm.uses !== 2) throw new Error('a seam of the whole cell walked from one side only');
+  }
+  f.loops = [outer.uses, ...holes.map((h) => h.uses)];
+  f._outer = 0;
+}
+
+/** Splits every edge at the crossings found on it (edge, parameter): the vertices there. */
+function splitAll(events, ctx) {
+  const { edges } = ctx, byEdge = new Map(), out = new Set();
+  for (const ev of events) (byEdge.get(ev.ei) ?? byEdge.set(ev.ei, []).get(ev.ei)).push(ev.t);
+  for (const [ei, ts0] of byEdge) {
+    const ts = ts0.sort((a, b) => a - b).filter((t, i, a) => i === 0 || t - a[i - 1] > 1e-12);
+    let target = ei, rest = ts;
+    const e = edges[ei];
+    if (e.closed) {
+      if (ts[0] <= 1e-9 || ts[0] >= 1 - 1e-9) {
+        // a ring crossed at its own vertex: open there
+        if (ctx.journal) ctx.journal.push({ ei, prev: { ...e } });
+        e.closed = false;
+        out.add(e.v0);
+        rest = ts.filter((t) => t > 1e-9 && t < 1 - 1e-9);
+      } else {
+        const n0 = edges.length, q0 = splitEdge(ei, ts[0], ctx);
+        out.add(q0);
+        if (edges.length > n0) { target = edges.length - 1; rest = ts.slice(1).map((t) => (t - ts[0]) / (1 - ts[0])); }
+        else rest = ts.slice(1).map((t) => t - ts[0]);
+      }
+    }
+    let endT = 1;
+    for (let i = rest.length - 1; i >= 0; i--) { out.add(splitEdge(target, rest[i] / endT, ctx)); endT = rest[i]; }
+  }
+  return out;
+}
+
+/** A loop's samples with both coordinates unwrapped along it (the periodic ones): {seq: [{x, ui, c: [u, v]}], ends}. */
+function trace2(f, loop, edges, scaleLen, per) {
+  const S = f.S, seq = [], ends = [];
+  loop.forEach((u, ui) => {
+    const e = edges[u.e], smp = samplesOf(e, scaleLen), n = smp.length;
+    ends.push(seq.length);
+    for (let j = 0; j + 1 < n; j++) { const i = u.rev ? n - 1 - j : j; seq.push({ x: smp[i].x, ui }); }
+  });
+  let prev = null;
+  for (const s of seq) {
+    const r = S.closest(s.x, prev);
+    const c = [r.u, r.v];
+    if (prev) for (const k of [0, 1]) if (per[k]) { const Pk = f.period[k]; while (c[k] - prev[k] > Pk / 2) c[k] -= Pk; while (prev[k] - c[k] > Pk / 2) c[k] += Pk; }
+    s.c = c; prev = c;
+  }
+  return { seq, ends };
+}
+
+/**
+ * The window's start on coordinate k where the face's loops cross the closing line fewest times, then with the most
+ * room from their corners (from all their points where they are not crossed): an analytic surface turned there, a
+ * B-spline's poles rotated to a knot there, a torus's v window moved.
+ */
+function placeSeam(f, k, ctx) {
+  const { edges, scaleLen } = ctx, S = f.S;
+  const traces = f.loops.map((l) => trace(f, l, edges, scaleLen, k));
+  const wrap = f.analytic ? 720 : f.params.poles.length - (f.params.pu ?? 3);
+  const lo = k === 0 ? (f.analytic ? 0 : S.dom[0]) : S.vRef - Math.PI;
+  const P0 = f.period[k], h = P0 / wrap;
+  const circ = (c, s0) => { const d = (((c - s0) % P0) + P0) % P0; return Math.min(d, P0 - d); };
+  let best = null;
+  for (let j = 0; j < wrap; j++) {
+    const s0 = lo + j * h;
+    let cuts = 0, room = Infinity;
+    for (const tr of traces) {
+      const hits = crossings(tr, s0).length;
+      cuts += hits;
+      if (hits) for (const e of tr.ends) room = Math.min(room, circ(tr.seq[e].c, s0));
+      else for (const q of tr.seq) room = Math.min(room, circ(q.c, s0));
+    }
+    if (!best || cuts < best.cuts || (cuts === best.cuts && room > best.room)) best = { j, cuts, room };
+  }
+  const shift = best.j * h;
+  if (k === 0) {
+    if (f.analytic) S.rotate(shift);
+    else {
+      const pu = f.params.pu ?? 3, n = f.params.poles.length - pu, P2 = f.params.poles.slice(0, n);
+      const rot = P2.slice(best.j).concat(P2.slice(0, best.j));
+      f.params = { ...f.params, poles: rot.concat(rot.slice(0, pu)) };
+      f.S = Surface.fromParams(f.params);
+    }
+    f.window = f.analytic ? [0, TAU] : [f.S.dom[0], f.S.dom[1]];
+  } else {
+    f.vWindow = [lo + shift, lo + shift + P0];
+    S.vRef = lo + shift + Math.PI;
+  }
+}
+
+/**
+ * The 3D curve of the closing line at coordinate k = c from w0 (at pa) to w1 (at pb): the exact line (a cylinder's
+ * or cone's generator) or circle (a sphere's meridian, a torus's tube circle or its circle round the axis) where both
+ * ends are on it within exact, else a B-spline surface's own iso curve, else a curve fitted along it.
+ */
+function isoCurve(f, k, c, w0, w1, pa, pb, exact) {
+  const S = f.S, p = (w) => (k === 0 ? S.eval(c, w).S : S.eval(w, c).S);
+  let rec = null;
+  if (f.analytic && norm(sub(p(w0), pa)) <= exact && norm(sub(p(w1), pb)) <= exact) {
+    if (k === 0 && (f.kind === 'cylinder' || f.kind === 'cone')) rec = lineEdge(pa, pb);
+    else if (f.kind === 'sphere' || f.kind === 'torus') {
+      let centre, n;
+      if (k === 0) {
+        const e = add(scale(S.x, Math.cos(c)), scale(S.y, Math.sin(c)));
+        centre = f.kind === 'torus' ? add(S.C, scale(e, S.R)) : S.C;
+        n = scale(cross(e, S.z), w1 > w0 ? 1 : -1);
+      } else {
+        centre = add(S.C, scale(S.z, S.r * Math.sin(c)));
+        n = scale(S.z, w1 > w0 ? 1 : -1);
+      }
+      const x0 = sub(pa, centre), r = norm(x0);
+      if (r > exact) rec = circleEdge(centre, unit(n), unit(x0), r, Math.abs(w1 - w0));
+    }
+    if (rec) for (let j = 0; j <= 16; j++) if (norm(sub(at(rec, j / 16), p(w0 + (j / 16) * (w1 - w0)))) > exact) { rec = null; break; }
+  }
+  if (!rec && S instanceof Surface) {
+    const cv = isoSpline(S, k, c, w0, w1);
+    if (cv) rec = { kind: 'spline', curve: cv };
+  }
+  if (!rec) {
+    const m = 24, ts = Array.from({ length: m + 1 }, (_, j) => j / m);
+    const pts = ts.map((t, j) => (j === 0 ? pa : j === m ? pb : p(w0 + t * (w1 - w0))));
+    rec = { kind: 'spline', curve: cubic(fitCurve(pts, { ts, tol: exact })) };
+  }
+  return rec;
 }
 
 /**
@@ -1289,7 +1672,7 @@ export function unify(shape, mesh, { lin, ang }) {
     const keep = faces0[idx.reduce((m, i) => (faces0[i].tris.length > faces0[m].tris.length ? i : m), idx[0])];
     let wV = 0, w = 0;
     for (const fi of idx) { wV += faces0[fi].meanV * faces0[fi].tris.length; w += faces0[fi].tris.length; }
-    faces.push({ ...keep, loops, tris: idx.flatMap((fi) => faces0[fi].tris), meanV: w ? wV / w : keep.meanV, labels: idx.map((fi) => faces0[fi].label) });
+    faces.push({ ...keep, loops, tris: idx.flatMap((fi) => faces0[fi].tris), meanV: w ? wV / w : keep.meanV, labels: idx.flatMap((fi) => faces0[fi].labels ?? [faces0[fi].label]) });
   }
   const joined = joinEdges(points, edges, faces, lin, ang);
   if (!merged && !joined) return null;
@@ -1297,6 +1680,53 @@ export function unify(shape, mesh, { lin, ang }) {
   const rec = assemble(mesh, { points, edges, faces, info, scaleLen: pre.scaleLen });
   rec._unified = { faces: merged, edges: joined };
   return rec;
+}
+
+/**
+ * Adjacent faces on one surface (sameDomain within lin, ang) merged in place, as unify merges them: the faces' loops
+ * less the edges between them, chained again; the merged face keeps the largest one's surface and stands for every
+ * group (labels). Facet faces and whole closed surfaces stay as they are. Returns how many merges were made.
+ */
+function mergeSameDomain(points, edges, faces, lin, ang, scaleLen) {
+  const usesOf = edges.map(() => []);
+  faces.forEach((f, fi) => { for (const l of f.loops) for (const u of l) usesOf[u.e].push(fi); });
+  const root = faces.map((_, i) => i);
+  const find = (i) => { while (root[i] !== i) i = root[i] = root[root[i]]; return i; };
+  let merged = 0;
+  edges.forEach((e, ei) => {
+    const fs = [...new Set(usesOf[ei])];
+    if (fs.length !== 2) return;
+    const [a, b] = fs;
+    if (faces[a].facet || faces[b].facet || faces[a].natural || faces[b].natural) return;
+    if (find(a) === find(b) || !sameDomain(faces[a], faces[b], lin, ang)) return;
+    root[find(b)] = find(a);
+    merged++;
+  });
+  if (!merged) return 0;
+  const groups = new Map();
+  faces.forEach((_, i) => { const r = find(i); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(i); });
+  const keepOf = (idx) => faces[idx.reduce((m, i) => (faces[i].tris.length > faces[m].tris.length ? i : m), idx[0])];
+  const out = [];
+  for (const [, idx] of groups) {
+    if (idx.length === 1) { out.push(faces[idx[0]]); continue; }
+    const set = new Set(idx), uses = [];
+    for (const fi of idx) for (const l of faces[fi].loops) for (const u of l) {
+      if (new Set(usesOf[u.e].filter((g) => set.has(g))).size >= 2) continue;    // between two of them: gone
+      uses.push({ ...u });
+    }
+    const loops = chainLoops(uses, edges);
+    // no edge left: the groups close up into a whole sphere or torus (its natural bounds); any other surface can't
+    const whole = loops && !loops.length;
+    if (!loops || (whole && !(keepOf(idx).kind === 'sphere' || keepOf(idx).kind === 'torus'))) { for (const fi of idx) out.push(faces[fi]); merged -= idx.length - 1; continue; }
+    const keep = keepOf(idx);
+    let wV = 0, w = 0;
+    for (const fi of idx) { wV += faces[fi].meanV * faces[fi].tris.length; w += faces[fi].tris.length; }
+    const g = { ...keep, loops, tris: idx.flatMap((fi) => faces[fi].tris), meanV: w ? wV / w : keep.meanV, labels: idx.map((fi) => faces[fi].label) };
+    if (whole) naturalBounds(g, points, edges, scaleLen);
+    out.push(g);
+  }
+  faces.splice(0, faces.length, ...out);
+  return merged;
 }
 
 /** Uses chained into loops (each use's end the next one's start); null when they don't close. */

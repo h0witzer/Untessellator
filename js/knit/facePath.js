@@ -276,7 +276,7 @@ function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close,
     wArea[o / 3] = wArea[o / 3 + 1] = wArea[o / 3 + 2] = Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]) / 6;
   }
   const bm = close ? bentMesh(positions, labels, surfaces) : null;
-  const fwd = strays(pp, positions, mesh.diag, null, false, wArea, true, bm?.bend);
+  const fwd = strays(pp, positions, mesh.diag, null, close, wArea, true, bm?.bend);
   info.preview_far = fwd.far; info.preview_beyond = fwd.beyond; info.preview_close = fwd.near / (fwd.totalNear || 1);
   if (fwd.beyond > 0 || fwd.far > 0.01 * (pp.length / 3)) {
     const faces = new Set((fwd.beyondAt.length ? fwd.beyondAt : fwd.farAt).map((i) => preview.face[Math.floor(i / 3)]));
@@ -302,6 +302,7 @@ function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close,
     info.uncovered_faces = bad.map((k) => `${k.analytic ? 'analytic' : 'fitted'} ${k.label}`);
     return { rejected: `the mesh off the solid (${((100 * back.beyond) / back.total).toFixed(2)}% of its area past 1%, ${((100 * back.far) / back.total).toFixed(2)}% past 0.5% of its size)`, info, bad };
   }
+  const pastAt = [];
   if (close && info.mesh_close > 0.01 && info.preview_close <= 0.01) {
     // a mesh point past CLOSE from the preview is measured again, bent by its own surface's sag (bentMesh), to the
     // surface of the face it is nearest
@@ -314,12 +315,17 @@ function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close,
       const pts = new Float64Array(idx.length * 3);
       idx.forEach((i, k) => { const q = bm.point(i, THIRDS); pts[k * 3] = q[0]; pts[k * 3 + 1] = q[1]; pts[k * 3 + 2] = q[2]; });
       const d = brep.distances(f, pts);
-      idx.forEach((i, k) => { if (!(d && d[k] <= tol)) past += area[i]; });
+      idx.forEach((i, k) => { if (!(d && d[k] <= tol)) { past += area[i]; pastAt.push(i); } });
     }
     info.mesh_close_preview = info.mesh_close;
     info.mesh_close = past / (back.total || 1);
   }
-  if (close && (info.preview_close > 0.01 || info.mesh_close > 0.01)) return { rejected: `not close enough to replace facets (${(100 * info.preview_close).toFixed(1)}% of its points and ${(100 * info.mesh_close).toFixed(1)}% of the mesh's area past ${CLOSE * 100}% of its size)`, info };
+  if (close && (info.preview_close > 0.01 || info.mesh_close > 0.01)) {
+    // named as the other verdicts name faces, so the next round fits them freely: the fewest faces whose share of what
+    // is past CLOSE, largest first, brings each side under its 1% (a found surface that strays from its own group)
+    const bad = closeFaces(fx, preview, fwd, back, pastAt, area, wArea, info, positions.length / 9);
+    return { rejected: `not close enough to replace facets (${(100 * info.preview_close).toFixed(1)}% of its points and ${(100 * info.mesh_close).toFixed(1)}% of the mesh's area past ${CLOSE * 100}% of its size)`, info, bad };
+  }
   const report = { ...fx.report, closed: true, valid: true, vol_err: volErr, free_edges: 0,
     secs: Math.round((performance.now() - t0) / 100) / 10, info };
   return { step: fx.step, report, shape: null, preview };
@@ -459,6 +465,35 @@ function nearestBary(a, b, c, p) {
  * bend them, for the CLOSE test (bentMesh's bend: a point past CLOSE of the bare triangles but within it of one so bent
  * is near).
  */
+/**
+ * The faces a closeness verdict names: on each side past its 1%, the faces holding what is past CLOSE (the preview's
+ * points by their face; the mesh's triangles, past after the bent measure or, unmeasured, as flagged, by the face
+ * written for their group), largest share first, until what is left is within the 1%.
+ */
+function closeFaces(fx, preview, fwd, back, pastAt, area, wArea, info, nT) {
+  const named = new Set();
+  const take = (share, total) => {
+    let left = 0;
+    for (const v of share.values()) left += v;
+    for (const [i, v] of [...share].sort((a, b) => b[1] - a[1])) { if (left <= 0.01 * total) break; named.add(i); left -= v; }
+  };
+  if (info.preview_close > 0.01) {
+    const share = new Map();
+    for (const [v] of fwd.flagged) { const f = preview.face[Math.floor(v / 3)]; share.set(f, (share.get(f) ?? 0) + wArea[v]); }
+    take(share, fwd.totalNear);
+  }
+  if (info.mesh_close > 0.01) {
+    const owner = new Int32Array(nT).fill(-1);
+    fx.faceKeys.forEach((k, i) => { for (const t of k?.g ?? []) owner[t] = i; });
+    const share = new Map();
+    for (const t of pastAt.length ? pastAt : back.flagged.map(([i]) => i)) if (owner[t] >= 0) share.set(owner[t], (share.get(owner[t]) ?? 0) + area[t]);
+    take(share, back.total);
+  }
+  const bad = [...named].map((i) => fx.faceKeys[i]).filter(Boolean);
+  info.far_faces = bad.map((k) => `${k.analytic ? 'analytic' : 'fitted'} ${k.label}`);
+  return bad;
+}
+
 function strays(pts, P, diag, w = null, flag = false, wNear = w, mark = false, bend = null) {
   const h = (OFF_MESH / 2) * diag, cells = new Map(), key = (x, y, z) => `${x},${y},${z}`;
   const nT = P.length / 9;

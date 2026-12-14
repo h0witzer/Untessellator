@@ -384,8 +384,8 @@ pub fn write(doc: &Doc, opts: &Options) -> Result<String, String> {
         return Err("no solids".to_string());
     }
     let tol = doc.solids.iter().map(|s| s.tolerance).fold(0.0f64, f64::max);
-    if !(tol > 0.0) || !tol.is_finite() {
-        return Err(format!("a tolerance that is not a positive number ({tol})"));
+    if let Some(s) = doc.solids.iter().find(|s| !(s.tolerance > 0.0) || !s.tolerance.is_finite()) {
+        return Err(format!("a tolerance that is not a positive number ({})", s.tolerance));
     }
     let app = w.add("APPLICATION_CONTEXT('core data for automotive mechanical design processes')");
     w.add(&format!("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{app})"));
@@ -399,19 +399,33 @@ pub fn write(doc: &Doc, opts: &Options) -> Result<String, String> {
     let mm = w.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
     let rad = w.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
     let sr = w.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())");
-    let unc = w.add(&format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{mm},'distance_accuracy_value','confusion accuracy')", real(tol)?));
-    let ctx3 = w.add(&format!(
-        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{rad},#{sr}))REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY'))"
-    ));
+    let context = |w: &mut W, tol: f64, n: usize| -> Result<usize, String> {
+        let unc = w.add(&format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{mm},'distance_accuracy_value','confusion accuracy')", real(tol)?));
+        Ok(w.add(&format!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{rad},#{sr}))REPRESENTATION_CONTEXT('Context #{n}','3D Context with UNIT and UNCERTAINTY'))"
+        )))
+    };
+    let ctx3 = context(&mut w, tol, 1)?;
 
-    let mut items = Vec::new();
-    for (si, s) in doc.solids.iter().enumerate() {
-        let item = solid(&mut w, s, opts).map_err(|e| format!("solid {si}: {e}"))?;
-        items.push(format!("#{item}"));
+    if doc.solids.len() == 1 {
+        let item = solid(&mut w, &doc.solids[0], opts).map_err(|e| format!("solid 0: {e}"))?;
+        let origin = w.place(&[0.0; 3], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0])?;
+        let rep = w.add(&format!("ADVANCED_BREP_SHAPE_REPRESENTATION({},(#{origin},#{item}),#{ctx3})", text(&name)));
+        w.add(&format!("SHAPE_DEFINITION_REPRESENTATION(#{shape_def},#{rep})"));
+    } else {
+        // Several bodies: each in its own representation with its own uncertainty, all tied to the part's shape. One
+        // uncertainty for the file is the loosest body's, and a reader merges every body's vertices that close
+        // (00001129_001: a 0.19 mm body made a 0.1 mm fillet ring of another, written to 6e-6, tear on reading).
+        let origin = w.place(&[0.0; 3], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0])?;
+        let part = w.add(&format!("SHAPE_REPRESENTATION({},(#{origin}),#{ctx3})", text(&name)));
+        w.add(&format!("SHAPE_DEFINITION_REPRESENTATION(#{shape_def},#{part})"));
+        for (si, s) in doc.solids.iter().enumerate() {
+            let ctx = context(&mut w, s.tolerance, si + 2)?;
+            let item = solid(&mut w, s, opts).map_err(|e| format!("solid {si}: {e}"))?;
+            let rep = w.add(&format!("ADVANCED_BREP_SHAPE_REPRESENTATION({},(#{origin},#{item}),#{ctx})", text(s.name.as_deref().unwrap_or("Body"))));
+            w.add(&format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{part},#{rep})"));
+        }
     }
-    let origin = w.place(&[0.0; 3], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0])?;
-    let rep = w.add(&format!("ADVANCED_BREP_SHAPE_REPRESENTATION({},(#{origin},{}),#{ctx3})", text(&name), items.join(",")));
-    w.add(&format!("SHAPE_DEFINITION_REPRESENTATION(#{shape_def},#{rep})"));
     let mut f = String::new();
     f.push_str("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Untessellator B-rep solid'),'2;1');\n");
     let stamp = doc.stamp.as_deref().unwrap_or(&opts.stamp).replace('\'', "");

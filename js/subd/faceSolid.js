@@ -133,24 +133,32 @@ export function curveAt(c, t, nder = 0) {
   });
 }
 
-/** Dense symmetric positive definite solve (Cholesky), B: n x dim. */
+/**
+ * Symmetric positive definite solve (Cholesky), B: n x dim. Only each row's envelope is worked (from its first
+ * nonzero to the diagonal): a fit's normal matrix is banded (a cubic's rows reach 3 poles either side) but for a closed
+ * curve's last pole, and the terms outside the envelope are exact zeros, so this is the dense factorisation's result
+ * in O(n x band^2) instead of O(n^3) (a 900-point mesh edge's pcurve: seconds to milliseconds).
+ */
 function solveSPD(A, B, n, dim) {
+  const first = new Int32Array(n);
+  for (let i = 0; i < n; i++) { let j = 0; while (j < i && A[i * n + j] === 0) j++; first[i] = j; }
   const L = new Float64Array(n * n);
   for (let j = 0; j < n; j++) {
     let s = A[j * n + j];
-    for (let k = 0; k < j; k++) s -= L[j * n + k] ** 2;
+    for (let k = first[j]; k < j; k++) s -= L[j * n + k] ** 2;
     const d = Math.sqrt(Math.max(s, 1e-300));
     L[j * n + j] = d;
     for (let i = j + 1; i < n; i++) {
+      if (first[i] > j) continue;                 // outside row i's envelope: zero
       let t = A[i * n + j];
-      for (let k = 0; k < j; k++) t -= L[i * n + k] * L[j * n + k];
+      for (let k = Math.max(first[i], first[j]); k < j; k++) t -= L[i * n + k] * L[j * n + k];
       L[i * n + j] = t / d;
     }
   }
   const X = B.map((r) => [...r]);
   for (let c = 0; c < dim; c++) {
-    for (let i = 0; i < n; i++) { let t = X[i][c]; for (let k = 0; k < i; k++) t -= L[i * n + k] * X[k][c]; X[i][c] = t / L[i * n + i]; }
-    for (let i = n - 1; i >= 0; i--) { let t = X[i][c]; for (let k = i + 1; k < n; k++) t -= L[k * n + i] * X[k][c]; X[i][c] = t / L[i * n + i]; }
+    for (let i = 0; i < n; i++) { let t = X[i][c]; for (let k = first[i]; k < i; k++) t -= L[i * n + k] * X[k][c]; X[i][c] = t / L[i * n + i]; }
+    for (let i = n - 1; i >= 0; i--) { let t = X[i][c]; for (let k = i + 1; k < n; k++) if (first[k] <= i) t -= L[k * n + i] * X[k][c]; X[i][c] = t / L[i * n + i]; }
   }
   return X;
 }

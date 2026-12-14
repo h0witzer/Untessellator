@@ -20,7 +20,7 @@ import { buildFacets } from '../meshCore.js';
 import { attachCurvature } from '../curvature.js';
 import { fitRegionAs } from '../gaussMap.js';
 import { fitPieces } from '../freeformFit.js';
-import { shareAxes } from './axes.js';
+import { shareAxes, absorbCoincident } from './axes.js';
 import { TIERS } from './tiers.js';
 
 export { loadOcct, writeStep, brepText, readBrep, readStep, kernelError } from './occt.js';
@@ -188,6 +188,11 @@ function knitOne(oc, { positions, labels, surfaces, oriented = false }, { fallba
     const r = shareAxes(mesh, surfs, axesOptions);
     surfs = r.surfaces;
     Object.assign(info, r.info, { axes_ms: Math.round(performance.now() - ta) });
+  }
+  // a group on its larger neighbour's surface takes it (axes.js absorbCoincident): one face, no edge between two fits
+  {
+    const ab = absorbCoincident(mesh, surfs);
+    if (ab.absorbed.size) { surfs = ab.surfaces; info.absorbed_coincident = ab.absorbed.size; }
   }
   // each build's time (ms_clean, ms_plain, ms_mesh_clean, ms_mesh_plain): where a part's seconds went
   // (BUILD.PROF: each build's problems too, probs_<name>)

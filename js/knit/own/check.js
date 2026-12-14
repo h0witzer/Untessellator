@@ -217,12 +217,7 @@ export function score(eng, shape, mesh, { bulge = 0 } = {}) {
   out.judge_ms = j.ms;
   // each face's area, for patchProblems' area check
   const areas = r.areas ?? [];
-  shape.ratios.clear();
-  if (shape._patchArea) for (let i = 0; i < areas.length; i++) {
-    const sf = j.faceAt[i], f = shape.faces[sf];
-    const ma = shape._patchArea.get(f.label);
-    if (ma) shape.ratios.set(f.label, f.facet ? 1 : areas[i] / ma);
-  }
+  setRatios(shape, j, areas);
   return out;
 }
 
@@ -230,7 +225,8 @@ export function score(eng, shape, mesh, { bulge = 0 } = {}) {
 
 function problemsOf(shape, j, faceOf, labels, ratios, { offFaces = null, boundary = null } = {}) {
   const r = j.report;
-  const labelOf = (sf) => shape.faces[sf]?.label;
+  // (a face merged from groups on one surface stands for all of them)
+  const labelsOf = (sf) => { const f = shape.faces[sf]; return f ? (f.labels ?? [f.label]) : []; };
   const invalid = new Set(), orient = new Set(), opened = new Set(), present = new Set();
   for (const [g, fi] of faceOf) if (!shape.faces[fi]?.dropped) present.add(g);
   // a report face index -> shape face; a report edge -> shape edge
@@ -243,16 +239,16 @@ function problemsOf(shape, j, faceOf, labels, ratios, { offFaces = null, boundar
     if (OPEN_KINDS.has(p.kind)) {
       if (boundary && e !== undefined && boundary.has(e)) continue;
       const sf = faceIn(p);
-      if (sf !== undefined) opened.add(labelOf(sf));
+      if (sf !== undefined) for (const g of labelsOf(sf)) opened.add(g);
       continue;
     }
     if (p.kind === 'not_connected' || p.kind === 'unused_edge') continue;
     const targets = faceIn(p) !== undefined ? [faceIn(p)] : e !== undefined ? facesOfEdge(e) : [];
-    for (const sf of targets) (ORIENT_KINDS.has(p.kind) ? orient : invalid).add(labelOf(sf));
+    for (const sf of targets) for (const g of labelsOf(sf)) (ORIENT_KINDS.has(p.kind) ? orient : invalid).add(g);
   }
-  for (const [s, f] of r.untessellated ?? []) invalid.add(labelOf(j.faceAt[j.base[s] + f]));
-  for (const sf of offFaces ?? []) invalid.add(labelOf(sf));
-  for (const f of shape.faces) if (f.dropped) present.delete(f.label);
+  for (const [s, f] of r.untessellated ?? []) for (const g of labelsOf(j.faceAt[j.base[s] + f])) invalid.add(g);
+  for (const sf of offFaces ?? []) for (const g of labelsOf(sf)) invalid.add(g);
+  for (const f of shape.faces) if (f.dropped) for (const g of f.labels ?? [f.label]) present.delete(g);
   const area = new Set();
   for (const [f, q] of ratios ?? []) if (!(q >= 1 / LOOP_AREA_RATIO && q <= LOOP_AREA_RATIO)) area.add(f);
   const missing = new Set([...new Set(labels)].filter((g) => !present.has(g)));
@@ -275,11 +271,27 @@ export function regionProblems(eng, r, region) {
 }
 
 function fillRatios(shape, j) {
-  const areas = j.report.areas ?? [];
+  setRatios(shape, j, j.report.areas ?? []);
+}
+
+/**
+ * Each group's area ratio: the area of the faces standing for it over the painted area of the groups they stand for
+ * (a face merged from groups on one surface stands for all of them, and one label's faces are summed).
+ */
+function setRatios(shape, j, areas) {
   shape.ratios.clear();
-  if (shape._patchArea) for (let i = 0; i < areas.length; i++) {
-    const f = shape.faces[j.faceAt[i]], ma = shape._patchArea.get(f.label);
-    if (ma) shape.ratios.set(f.label, f.facet ? 1 : areas[i] / ma);
+  if (!shape._patchArea) return;
+  const built = new Map(), groupsOf = new Map();
+  for (let i = 0; i < areas.length; i++) {
+    const f = shape.faces[j.faceAt[i]], gs = f.labels ?? [f.label], key = gs.join(',');
+    built.set(key, (built.get(key) ?? 0) + areas[i]);
+    groupsOf.set(key, { gs, facet: f.facet });
+  }
+  for (const [key, a] of built) {
+    const { gs, facet } = groupsOf.get(key);
+    let ma = 0;
+    for (const g of gs) ma += shape._patchArea.get(g) ?? 0;
+    if (ma) for (const g of gs) shape.ratios.set(g, facet ? 1 : a / ma);
   }
 }
 
@@ -289,14 +301,15 @@ export function strayFaces(eng, faceOf, labels, mesh, tol) {
   const j = judged(eng, shape, mesh);
   if (!j.preview) return out;
   const want = new Map();
-  for (const g of labels) { const fi = faceOf.get(g); if (fi !== undefined) want.set(fi, g); }
+  // (a face merged from groups on one surface: all of them)
+  for (const g of labels) { const fi = faceOf.get(g); if (fi !== undefined) (want.get(fi) ?? want.set(fi, []).get(fi)).push(g); }
   const P = j.preview.positions, F = j.preview.face, lim = Math.min(tol, OFF_MESH * mesh.diag);
   for (let t = 0; t < F.length; t++) {
-    const sf = j.faceAt[F[t]], g = want.get(sf);
-    if (g === undefined || out.has(g)) continue;
+    const sf = j.faceAt[F[t]], gs = want.get(sf);
+    if (gs === undefined || out.has(gs[0])) continue;
     for (let k = 0; k < 3; k++) {
       const o = t * 9 + k * 3;
-      if (!nearMeshWithin(mesh, [P[o], P[o + 1], P[o + 2]], lim)) { out.add(g); break; }
+      if (!nearMeshWithin(mesh, [P[o], P[o + 1], P[o + 2]], lim)) { for (const g of gs) out.add(g); break; }
     }
   }
   return out;
