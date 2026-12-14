@@ -273,8 +273,9 @@ function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close,
   if (!jr.closed) return { rejected: 'not closed', info, bad: named(jr.bad_faces ?? []) };
   if (!jr.valid) return { rejected: 'not valid', info, bad: named(jr.bad_faces ?? []) };
   if (!jr.tessellated) return { rejected: `${jr.untessellated.length} faces the kernel could not tessellate`, info, bad: named(jr.untessellated.map(([sI, f]) => [sI, f])) };
-  // a volume off is no face named: the checks after it name the faces off the mesh, the mesh off the solid and (after a
-  // knit) the faces not close, so they run first and a volume off with any of them is rejected with its faces named
+  // a volume off alone names the faces whose shares of it are off (volumeFaces): the checks after it name the faces off
+  // the mesh, the mesh off the solid and (after a knit) the faces not close, so they run first and a volume off with
+  // any of them is rejected with their faces named
   const volOff = !(volErr !== null && volErr < 0.01) ? `volume ${((volErr ?? 1) * 100).toFixed(2)}% off` : null;
   const also = (why) => (volOff ? `${volOff}; ${why}` : why);
   // the preview on the mesh (in place of score's few points per face): the faces with points past OFF_MESH named
@@ -334,7 +335,7 @@ function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close,
     const bad = closeFaces(fx, preview, fwd, back, pastAt, area, wArea, info, positions.length / 9);
     return { rejected: also(`not close enough to replace facets (${(100 * info.preview_close).toFixed(1)}% of its points and ${(100 * info.mesh_close).toFixed(1)}% of the mesh's area past ${CLOSE * 100}% of its size)`), info, bad };
   }
-  if (volOff) return { rejected: volOff, info };
+  if (volOff) return { rejected: volOff, info, bad: volumeFaces(fx, jr, base, mesh, vm, info) };
   const report = { ...fx.report, closed: true, valid: true, vol_err: volErr, free_edges: 0,
     secs: Math.round((performance.now() - t0) / 100) / 10, info };
   return { step: fx.step, report, shape: null, preview };
@@ -500,6 +501,50 @@ function closeFaces(fx, preview, fwd, back, pastAt, area, wArea, info, nT) {
   }
   const bad = [...named].map((i) => fx.faceKeys[i]).filter(Boolean);
   info.far_faces = bad.map((k) => `${k.analytic ? 'analytic' : 'fitted'} ${k.label}`);
+  return bad;
+}
+
+/**
+ * The faces a volume verdict names: each face's share of its solid's volume (the checker's, integrated over its
+ * surface about the solid's origin, the mean of its points) against its group's (its mesh triangles' about the same
+ * origin, plus the volume between them and its surface, faceSolid's bulge); the faces off in the direction the whole
+ * is off, largest first, until what is left is within the 1%. Faces that miss each other (their edges off their
+ * surfaces, within the tolerance) bound no volume across the gap, and what is missed counts by its lever from the
+ * origin: the faces it lies at come first, as the ends of a long pin whose chamfers were painted in slivers
+ * (00001439_023).
+ */
+function volumeFaces(fx, jr, base, mesh, vm, info) {
+  if (!Array.isArray(jr.volumes)) return [];
+  const { V, T, src } = mesh;
+  let nSoup = 0;
+  for (const s of src) if (s + 1 > nSoup) nSoup = s + 1;   // (a loop: too many to spread into Math.max in a browser)
+  const kept = new Int32Array(nSoup).fill(-1);
+  src.forEach((s, t) => { kept[s] = t; });
+  const origins = fx.solids.map(({ points }) => {
+    const o = [0, 0, 0], n = Math.max(points.length, 1);
+    for (const p of points) for (let k = 0; k < 3; k++) o[k] += p[k] / n;
+    return o;
+  });
+  const tet = (o, a, b, c) => dot(sub(a, o), cross(sub(b, o), sub(c, o))) / 6;
+  const off = jr.volumes.map((v, i) => {
+    const k = fx.faceKeys[i], si = base.findLastIndex((b0) => b0 <= i), o = origins[si];
+    if (!k || !o) return 0;
+    let m = k.bulge ?? 0;
+    for (const t of k.g ?? []) { const kt = kept[t]; if (kt >= 0) { const [a, b, c] = T[kt]; m += tet(o, V[a], V[b], V[c]); } }
+    return v - m;
+  });
+  // the whole's error as the volume verdict measured it (signed: the solid's less the mesh's plus the bulge)
+  const err = Math.abs(jr.volume) - (Math.abs(vm) + info.bulge_volume), sgn = Math.sign(err), bar = 0.01 * Math.abs(vm);
+  info.volume_faces_sum = Math.round(off.reduce((s, x) => s + x, 0) * 10) / 10;
+  info.volume_err = Math.round(err * 10) / 10;
+  const named = [];
+  let left = err;
+  for (const i of [...off.keys()].filter((i) => Math.sign(off[i]) === sgn).sort((a, b) => Math.abs(off[b]) - Math.abs(off[a]))) {
+    if (Math.abs(left) <= bar) break;
+    named.push(i); left -= off[i];
+  }
+  const bad = named.map((i) => fx.faceKeys[i]).filter(Boolean);
+  info.volume_faces = named.map((i) => `${fx.faceKeys[i].analytic ? 'analytic' : 'fitted'} ${fx.faceKeys[i].label}: ${Math.round(off[i])}`);
   return bad;
 }
 

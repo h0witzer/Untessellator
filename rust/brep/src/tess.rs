@@ -62,22 +62,112 @@ impl Verts {
     }
 }
 
-/// Triangulates the face; Ok(Err(why)) when it cannot be.
+/// The loops as the triangulation takes them (each loop's points kept, in order), for a face it refuses as written:
+/// points of a loop equal but for rounding (closer than 1e-12 of their coordinates' size: two model vertices or an
+/// edge's ends meeting where the arithmetic cannot tell them apart) are one point, and a point whose two sides
+/// double back along one line goes (a slit of no width: nothing inside; the checks report one longer than the
+/// tolerance as an edge running past its vertex). A loop left with fewer than three points has no width and is
+/// left out. Nothing is merged by the tolerance: two points the tolerance makes one but the arithmetic can tell apart
+/// stay two (a reader keeps them two: OCCT reads edges meeting through one shorter than the tolerance as crossing).
+fn kept_points(polys: &[Poly], su: f64, sv: f64) -> Vec<Vec<usize>> {
+    polys
+        .iter()
+        .map(|p| {
+            let n = p.uv.len();
+            let sc = |i: usize| [p.uv[i][0] * su, p.uv[i][1] * sv];
+            let size = (0..n).map(|i| { let q = sc(i); q[0].abs().max(q[1].abs()) }).fold(0.0, f64::max);
+            let close = |i: usize, j: usize| {
+                let (a, b) = (sc(i), sc(j));
+                (a[0] - b[0]).hypot(a[1] - b[1]) <= 1e-12 * size
+            };
+            let mut kept: Vec<usize> = Vec::with_capacity(n);
+            for i in 0..n {
+                if kept.last().is_some_and(|&j| close(j, i)) {
+                    continue;
+                }
+                kept.push(i);
+            }
+            // the loop's end against its start
+            while kept.len() > 1 && close(kept[kept.len() - 1], kept[0]) {
+                kept.pop();
+            }
+            // spikes: a point whose sides double back along one line (a slit no wider than rounding)
+            loop {
+                let m = kept.len();
+                if m < 3 {
+                    break;
+                }
+                let q = |k: usize| {
+                    let i = kept[k % m];
+                    [p.uv[i][0] * su, p.uv[i][1] * sv]
+                };
+                let spike = (0..m).find(|&k| {
+                    let (q0, q1, q2) = (q(k + m - 1), q(k), q(k + 1));
+                    let (a, b) = ([q1[0] - q0[0], q1[1] - q0[1]], [q2[0] - q1[0], q2[1] - q1[1]]);
+                    let (la, lb) = (a[0].hypot(a[1]), b[0].hypot(b[1]));
+                    // no width but rounding: the shorter side's far end off the longer side's line
+                    la > 0.0 && lb > 0.0 && (a[0] * b[1] - a[1] * b[0]).abs() <= 1e-12 * size * la.max(lb) && a[0] * b[0] + a[1] * b[1] < 0.0
+                });
+                match spike {
+                    Some(k) => {
+                        kept.remove(k);
+                    }
+                    None => break,
+                }
+            }
+            if kept.len() < 3 {
+                kept.clear();
+            }
+            kept
+        })
+        .collect()
+}
+
+/// A coordinate as the triangulation takes it: one smaller than it can hold (spade::MIN_ALLOWED_VALUE) is zero.
+fn held(x: f64) -> f64 {
+    if x.abs() < spade::MIN_ALLOWED_VALUE {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// Triangulates the face; Ok(Err(why)) when it cannot be. Its loops as written first; a face the triangulation
+/// refuses so (its exact tests reading a crossing or an overlap the checks find inside the tolerance, or a point it
+/// cannot hold) is taken again with its features inside the tolerance as one point (`kept_points`).
 pub fn tessellate(face: &Face, polys: &[Poly], defl: f64, origin: V3, budget: usize, watch: &Watch) -> Result<Result<FaceMesh, &'static str>, Stop> {
+    if polys.iter().any(|p| p.uv.len() < 2) {
+        return Ok(Err("a loop of fewer than two points"));
+    }
+    let all: Vec<Vec<usize>> = polys.iter().map(|p| (0..p.uv.len()).collect()).collect();
+    match triangulate(face, polys, all, defl, origin, budget, watch)? {
+        Ok(m) => Ok(Ok(m)),
+        Err(why) => {
+            let (su, sv) = rates(&face.surf, polys);
+            match triangulate(face, polys, kept_points(polys, su, sv), defl, origin, budget, watch)? {
+                Ok(m) => Ok(Ok(m)),
+                Err(_) => Ok(Err(why)),
+            }
+        }
+    }
+}
+
+fn triangulate(face: &Face, polys: &[Poly], kept: Vec<Vec<usize>>, defl: f64, origin: V3, budget: usize, watch: &Watch) -> Result<Result<FaceMesh, &'static str>, Stop> {
     let surf = &face.surf;
     let (su, sv) = rates(surf, polys);
     let mut cdt = Cdt::new();
     let mut verts = Verts { uv: Vec::new(), p3: Vec::new() };
     let mut handles: Vec<Vec<spade::handles::FixedVertexHandle>> = Vec::with_capacity(polys.len());
-    for p in polys {
-        let mut hs = Vec::with_capacity(p.uv.len());
-        for (q, x) in p.uv.iter().zip(&p.p3) {
+    for (p, kept) in polys.iter().zip(kept) {
+        let mut hs = Vec::with_capacity(kept.len());
+        for i in kept {
             watch.tick(1)?;
-            let h = match cdt.insert(Point2::new(q[0] * su, q[1] * sv)) {
+            let q = p.uv[i];
+            let h = match cdt.insert(Point2::new(held(q[0] * su), held(q[1] * sv))) {
                 Ok(h) => h,
                 Err(_) => return Ok(Err("a point the triangulation refuses")),
             };
-            verts.set(h.index(), *q, Some(*x));
+            verts.set(h.index(), q, Some(p.p3[i]));
             hs.push(h);
         }
         handles.push(hs);
@@ -85,9 +175,6 @@ pub fn tessellate(face: &Face, polys: &[Poly], defl: f64, origin: V3, budget: us
     watch.charge(verts.uv.len() * 64)?;
     for hs in &handles {
         let n = hs.len();
-        if n < 2 {
-            return Ok(Err("a loop of fewer than two points"));
-        }
         for i in 0..n {
             watch.tick(1)?;
             let (a, b) = (hs[i], hs[(i + 1) % n]);
@@ -179,7 +266,7 @@ pub fn tessellate(face: &Face, polys: &[Poly], defl: f64, origin: V3, budget: us
             watch.charge(add.len() * 64)?;
             for p in add {
                 watch.tick(1)?;
-                if cdt.insert(p).is_err() {
+                if cdt.insert(Point2::new(held(p.x), held(p.y))).is_err() {
                     return Ok(Err("a point the triangulation refuses"));
                 }
             }

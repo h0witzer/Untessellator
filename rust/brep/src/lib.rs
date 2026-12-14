@@ -83,6 +83,9 @@ pub struct Report {
     pub types: Vec<&'static str>,
     /// each face's area (integrated over its surface), in the same order; 0 for a face not tessellated
     pub areas: Vec<f64>,
+    /// each face's share of its solid's volume (integrated over its surface, about the solid's origin: the mean of its
+    /// points), in the same order; 0 for a face not tessellated
+    pub volumes: Vec<f64>,
     pub counts: BTreeMap<&'static str, usize>,
     /// the worst of each measure, in model units
     pub worst: BTreeMap<&'static str, f64>,
@@ -192,6 +195,7 @@ pub fn judge(doc: &Doc, opts: &Options, watch: &Watch) -> Report {
                 sr.valid = sr.closed && !ps.iter().any(|p| !warning(p.kind));
                 for (f, m) in meshes.into_iter().enumerate() {
                     r.areas.push(m.as_ref().map(|m| m.area).unwrap_or(0.0));
+                    r.volumes.push(m.as_ref().map(|m| m.volume).unwrap_or(0.0));
                     match m {
                         Err(why) => {
                             r.untessellated.push((si, f, why));

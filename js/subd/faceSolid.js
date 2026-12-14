@@ -1085,8 +1085,10 @@ export function faceSolid(vertices, triangles, labels, { scale = null, tol = FIT
   // the volume between the mesh (its triangles are chords) and the faces' surfaces: per triangle its area times the
   // surface's mean offset outward from it, the mean of the offsets at its sides' midpoints (exact for a quadratic
   // bulge). A solid on these surfaces has the mesh's volume plus this; what a volume check sees beyond it is no fit.
+  // (faceBulge: each face's own, in out's order, for the face path's volume verdict)
   let bulge = 0;
-  for (const f of faces) {
+  const faceBulge = faces.map(() => 0);
+  faces.forEach((f, fi) => {
     const sgn = f.sense ? 1 : -1;
     for (const ti of f.g.tris) {
       const [a, b, c] = triangles[ti].map((v) => vertices[v]), A = len(cross(sub(b, a), sub(c, a))) / 2;
@@ -1097,10 +1099,12 @@ export function faceSolid(vertices, triangles, labels, { scale = null, tol = FIT
         d += dot(sub(r.S, mid), f.S.normal(r.u, r.v)[1]) * sgn / 3;
       }
       bulge += A * d;
+      faceBulge[fi] += A * d;
     }
-  }
+  });
   const report = {
     bulgeVolume: bulge,
+    faceBulge,
     looseEdges: loose.slice(0, 10),
     edgeGaps,
     faces: out.length, edges: edges.length, maxFit: Math.max(...faces.map((f) => f.info.max_err)), edgeTol: edgeTol / diag,

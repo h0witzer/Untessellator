@@ -435,6 +435,31 @@ fn loops_in_parameters(
         if at_vertex > 0 {
             c.add("vertex_crossing", Some(f), None, None, at_vertex as f64, 0.0);
         }
+        // a loop doubling back along one line at a vertex: the zero-width limit of an edge running past its vertex
+        // and back (no crossing to find); its reach the shorter of the two sides
+        for (l, q) in scaled.iter().enumerate() {
+            let n = q.len();
+            if n < 3 {
+                continue;
+            }
+            let size = q.iter().map(|x| x[0].abs().max(x[1].abs())).fold(0.0, f64::max);
+            for i in 0..n {
+                if !(i == 0 || ps[l].use_of[i] != ps[l].use_of[i - 1]) {
+                    continue;
+                }
+                let (q0, q1, q2) = (q[(i + n - 1) % n], q[i], q[(i + 1) % n]);
+                let (a, b) = ([q1[0] - q0[0], q1[1] - q0[1]], [q2[0] - q1[0], q2[1] - q1[1]]);
+                let (la, lb) = (a[0].hypot(a[1]), b[0].hypot(b[1]));
+                // no width but rounding: the shorter side's far end off the longer side's line
+                if la > 0.0 && lb > 0.0 && (a[0] * b[1] - a[1] * b[0]).abs() <= 1e-12 * size * la.max(lb) && a[0] * b[0] + a[1] * b[1] < 0.0 {
+                    let p3 = &ps[l].p3;
+                    let reach = dist(p3[(i + n - 1) % n], p3[i]).min(dist(p3[i], p3[(i + 1) % n]));
+                    if reach > tol {
+                        overshoot = overshoot.max(reach);
+                    }
+                }
+            }
+        }
         if overshoot > 0.0 {
             c.add("edge_overshoot", Some(f), None, None, overshoot, tol);
         }
