@@ -950,18 +950,53 @@ export function faceSolid(vertices, triangles, labels, { scale = null, tol = FIT
   const out = faces.map((f) => ({ params: f.analytic ? f.S.stepParams() : f.params, sense: f.sense, bounds: [], label: f.g.label, info: f.info }));
   const pcOf = (e, gi) => edges[e.c].pcurves.find((x) => x.face === gi && x.rev === e.rev).pc;
   const uvAt = (e, gi, t) => curveAt(pcOf(e, gi), e.rev ? 1 - t : t)[0];
+  // twice the signed area a loop of a face's edges encloses in its parameters
+  const area2 = (entries, gi) => {
+    let a = 0;
+    for (const e of entries) for (let j = 0; j < 16; j++) { const p = uvAt(e, gi, j / 16), q = uvAt(e, gi, (j + 1) / 16); a += p[0] * q[1] - p[1] * q[0]; }
+    // (and across any gap between one edge's end and the next's start: a three-sided face's collapsed side)
+    entries.forEach((e, i) => { const p = uvAt(e, gi, 1), q = uvAt(entries[(i + 1) % entries.length], gi, 0); a += p[0] * q[1] - p[1] * q[0]; });
+    return a;
+  };
+  // whether the middle of the first edge of loop a lies inside loop b, in the face's parameters (crossing count)
+  const insideOf = (a, b, gi) => {
+    const q = uvAt(a[0], gi, 0.5), poly = b.flatMap((e) => Array.from({ length: 16 }, (_, j) => uvAt(e, gi, j / 16)));
+    let c = false;
+    for (let k = 0; k < poly.length; k++) {
+      const p = poly[k], r = poly[(k + 1) % poly.length];
+      if ((p[1] > q[1]) !== (r[1] > q[1]) && q[0] < p[0] + ((q[1] - p[1]) * (r[0] - p[0])) / (r[1] - p[1])) c = !c;
+    }
+    return c;
+  };
+  // a loop through a vertex twice (a group's border pinched there: a hole touching the outer border, 00005406_001's
+  // holes tangent to the plate's edge) split there into its two circuits when one is a hole of the other (running the
+  // other way, and inside it), as the originals write such a face (the hole a loop of its own, sharing the vertex; one
+  // loop through it twice reads back as invalid in OCCT); any other pinch (a face pinched to a point) stays one loop
+  const startOf = (e) => (e.rev ? edges[e.c].v1 : edges[e.c].v0);
+  const pinchSplit = (entries, gi) => {
+    const out = [], work = [entries];
+    next: while (work.length) {
+      const l = work.pop();
+      for (let i = 0; i < l.length; i++) for (let j = i + 1; j < l.length; j++) {
+        if (startOf(l[i]) !== startOf(l[j])) continue;
+        const inner = l.slice(i, j), rest = l.slice(0, i).concat(l.slice(j));
+        const ai = area2(inner, gi), ar = area2(rest, gi);
+        if (ai * ar >= 0) continue;
+        // (the smaller of the two the hole)
+        const [hole, outer] = Math.abs(ai) < Math.abs(ar) ? [inner, rest] : [rest, inner];
+        if (insideOf(hole, outer, gi)) { work.push(inner, rest); continue next; }
+      }
+      out.push(l);
+    }
+    return out;
+  };
   for (const f of faces) {
-    const loops = loopsOf[f.gi];
+    let loops = loopsOf[f.gi];
     // (an analytic face on a surface that closes round but not closing round itself, a fillet's quarter, has its
     // seam off it and is bounded as any other)
     if (!f.periodic || (f.analytic && !seamAt.get(f.gi)?.size)) {
-      const areas = loops.map((entries) => {
-        let a = 0;
-        for (const e of entries) for (let j = 0; j < 16; j++) { const p = uvAt(e, f.gi, j / 16), q = uvAt(e, f.gi, (j + 1) / 16); a += p[0] * q[1] - p[1] * q[0]; }
-        // (and across any gap between one edge's end and the next's start: a three-sided face's collapsed side)
-        entries.forEach((e, i) => { const p = uvAt(e, f.gi, 1), q = uvAt(entries[(i + 1) % entries.length], f.gi, 0); a += p[0] * q[1] - p[1] * q[0]; });
-        return Math.abs(a);
-      });
+      loops = loops.flatMap((l) => pinchSplit(l, f.gi));
+      const areas = loops.map((entries) => Math.abs(area2(entries, f.gi)));
       const outer = areas.indexOf(Math.max(...areas));
       loops.forEach((entries, li) => out[f.gi].bounds.push({ outer: li === outer, edges: entries.map((e) => ({ e: e.c, forward: !e.rev })) }));
       // a fitted face's share of its surface's domain (the rest of the net hangs outside the face)

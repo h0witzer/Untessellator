@@ -184,6 +184,51 @@ pub struct Poly {
 
 /// Every loop of face f as a polygon.
 pub fn polygons(edges: &Edges, f: usize) -> Vec<Poly> {
+    let mut ps = loop_polygons(edges, f);
+    one_point_per_vertex(edges, f, &mut ps);
+    ps
+}
+
+/// A vertex the face's loops pass more than once (two loops touching at it, or one loop pinched there) is one point:
+/// each use's start is its edge's own end, and two edges' ends at one vertex differ by rounding (1e-14), which a
+/// triangulation's exact tests read as two points whose sides cross. Copies of a vertex within the solid's tolerance
+/// of each other in the face's (scaled) parameters take the first copy's place; copies a period apart (a seam) or
+/// apart round a pole stay where they are.
+fn one_point_per_vertex(edges: &Edges, f: usize, ps: &mut [Poly]) {
+    let face = &edges.solid.faces[f];
+    let mut starts: std::collections::HashMap<usize, Vec<(usize, usize)>> = std::collections::HashMap::new();
+    for (l, (p, lp)) in ps.iter().zip(&face.loops).enumerate() {
+        for i in 0..p.uv.len() {
+            if i == 0 || p.use_of[i] != p.use_of[i - 1] {
+                let u = &lp.uses[p.use_of[i]];
+                let e = &edges.solid.edges[u.e];
+                starts.entry(if u.fwd { e.v0 } else { e.v1 }).or_default().push((l, i));
+            }
+        }
+    }
+    if starts.values().all(|at| at.len() < 2) {
+        return;
+    }
+    let (su, sv) = crate::check::rates(&face.surf, ps);
+    let tol = edges.solid.tol;
+    for at in starts.values().filter(|at| at.len() > 1) {
+        for k in 1..at.len() {
+            let (l, i) = at[k];
+            let q = ps[l].uv[i];
+            let first = at[..k].iter().copied().find(|&(l0, i0)| {
+                let q0 = ps[l0].uv[i0];
+                ((q[0] - q0[0]) * su).hypot((q[1] - q0[1]) * sv) <= tol
+            });
+            if let Some((l0, i0)) = first {
+                let (uv, p3) = (ps[l0].uv[i0], ps[l0].p3[i0]);
+                ps[l].uv[i] = uv;
+                ps[l].p3[i] = p3;
+            }
+        }
+    }
+}
+
+fn loop_polygons(edges: &Edges, f: usize) -> Vec<Poly> {
     let face = &edges.solid.faces[f];
     let surf = &face.surf;
     face.loops
