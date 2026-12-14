@@ -186,6 +186,31 @@ function cubic(c) {
   throw new Error(`no cubic for a degree ${c.p} curve of ${c.poles.length} poles`);
 }
 
+/**
+ * Each cone a face is on gets the half its triangles are on (params.side: 1 along the axis from the apex, -1 against
+ * it), so its corners are placed on that half (geometry.js distNormal): a fit's cone is a double cone, and a corner
+ * projected from a mesh point nearer the other half lands on it (00001025_001: nearly flat cones, corners on the
+ * other half 0.11 mm off their faces, which a reader places across the apex). A cone whose faces lie on both halves
+ * stays double.
+ */
+function coneSides(mesh, surfaces) {
+  const { V, T, F } = mesh;
+  const vote = new Map();
+  for (let t = 0; t < T.length; t++) {
+    const s = surfaces.get(F[t]);
+    if (!s || s[0] !== 'cone') continue;
+    const p = s[1], a = unit(p.axis), [i, j, k] = T[t];
+    const c = [0, 1, 2].map((d) => (V[i][d] + V[j][d] + V[k][d]) / 3);
+    vote.set(F[t], (vote.get(F[t]) ?? 0) + Math.sign(dot(sub(c, p.apex), a)));
+  }
+  const side = new Map();
+  for (const [g, n] of vote) {
+    const p = surfaces.get(g)[1], s = Math.sign(n), was = side.get(p);
+    side.set(p, was === undefined || was === s ? s : 0);
+  }
+  for (const [p, s] of side) { if (s) p.side = s; else delete p.side; }
+}
+
 // ── the build ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 export function buildTopo(eng, mesh, surfaces, { facetLabels = null, only = null, variantOf = null, topo: topoIn = null, ssiCache = undefined } = {}) {
@@ -198,6 +223,7 @@ export function buildTopo(eng, mesh, surfaces, { facetLabels = null, only = null
   Object.assign(info, topo.info);
   const pinchPos = new Map();
   if (BUILD.PINCH) surfaces = tangentPinches(mesh, surfaces, topo, pinchPos, info);
+  coneSides(mesh, surfaces);
   const surf = (f) => surfaces.get(f) ?? null;
   const ck = (v, b) => v * BODY_STRIDE + b;
   const inside = only ? (g) => only.has(g) : () => true;

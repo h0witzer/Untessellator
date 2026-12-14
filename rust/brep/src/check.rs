@@ -241,6 +241,8 @@ pub fn check_solid(s: usize, edges: &Edges, polys: &[Vec<Poly>], watch: &Watch) 
         let uses: Vec<Vec<(usize, bool)>> = face.loops.iter().map(|l| l.uses.iter().map(|u| (u.e, u.fwd)).collect()).collect();
         let seam_edge = |e: usize| solid.edges[e].seam.is_some();
         loops_in_parameters(&mut c, f, face.sense, &face.surf, ps, &uses, &seam_edge, tol, watch)?;
+        let projected = |e: usize| !solid.edges[e].written_pcurves();
+        cone_side(&mut c, f, &face.surf, ps, &uses, &projected, tol);
     }
     drop(bump);
     Ok(Found { problems, worst })
@@ -291,6 +293,52 @@ pub fn inside(uv: &[V2], q: V2) -> bool {
         }
     }
     c
+}
+
+/// A cone has two halves meeting at its apex. An edge written without pcurves is placed on a face by a reader at
+/// its nearest points on the cone, on either half (OCCT's projection takes the nearer). A point of such an edge
+/// nearer the half the face is not on than the half it is on, and farther than the tolerance from the apex, a reader
+/// puts on the other half: the loop folds across the apex there (OCCT: SelfIntersectingWire, UnorientableShape). The
+/// worst such point of the face: how far it is off its own half (value) against how far off the other (limit).
+fn cone_side(c: &mut Ctx, f: usize, surf: &Surf, ps: &[Poly], uses: &[Vec<(usize, bool)>], projected: &dyn Fn(usize) -> bool, tol: f64) {
+    let Surf::Cone(fr, r, t) = surf else { return };
+    let (r, t) = (*r, *t);
+    if t.abs() < 1e-15 {
+        return;
+    }
+    let apex = -r / t;
+    let mut worst: Option<(f64, f64, usize)> = None;
+    for (l, p) in ps.iter().enumerate() {
+        for i in 0..p.p3.len() {
+            let (e, _) = uses[l][p.use_of[i]];
+            // a point the face's own placement already puts past the apex is for the apex checks
+            if !projected(e) || r + p.uv[i][1] * t < 0.0 {
+                continue;
+            }
+            let q = fr.local(p.p3[i]);
+            let (rho, z) = (q[0].hypot(q[1]), q[2]);
+            let to_apex = rho.hypot(z - apex);
+            if to_apex <= tol {
+                continue;
+            }
+            // in the point's half-plane: its own half is rho = r + z t >= 0, the other rho = -(r + z t) >= 0
+            let half = |s: f64| {
+                let zs = (z + t * (s * rho - r)) / (1.0 + t * t);
+                if s * (r + zs * t) >= 0.0 {
+                    (s * (r + zs * t) - rho).hypot(zs - z)
+                } else {
+                    to_apex
+                }
+            };
+            let (own, other) = (half(1.0), half(-1.0));
+            if other < own && worst.is_none_or(|w| own > w.0) {
+                worst = Some((own, other, e));
+            }
+        }
+    }
+    if let Some((own, other, e)) = worst {
+        c.add("cone_other_half", Some(f), Some(e), None, own, other);
+    }
 }
 
 /// The surface's mean rates |Su|, |Sv| over the points: the scale that makes its parameters about model units.

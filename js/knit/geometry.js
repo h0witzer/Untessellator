@@ -22,7 +22,8 @@ export function unit(a) {
 }
 
 /**
- * Signed distance and unit gradient of point x to a surface. Cones are double cones. A bspline's
+ * Signed distance and unit gradient of point x to a surface. A cone is the half its face is on (params.side), else
+ * a double cone. A bspline's
  * (js/freeformFit.js params) is the distance along its natural normal at the closest point.
  */
 export function distNormal(kind, p, x) {
@@ -45,9 +46,12 @@ export function distNormal(kind, p, x) {
   const u = scale(rad, 1 / Math.max(rho, 1e-300));
   if (kind === 'cylinder') return [rho - p.radius, u];
   if (kind === 'cone') {
+    // the half the face is on (params.side, own/build.js coneSides), else the nearer: behind the apex on its own
+    // half, a point's nearest is the apex
     const ca = Math.cos(p.halfAngle), sa = Math.sin(p.halfAngle);
-    const s = z >= 0 ? 1 : -1;
-    return [rho * ca - Math.abs(z) * sa, sub(scale(u, ca), scale(a, s * sa))];
+    const s = p.side ?? (z >= 0 ? 1 : -1);
+    if (rho * sa + s * z * ca < 0) { const l = norm(v); return [l, scale(v, 1 / Math.max(l, 1e-300))]; }
+    return [rho * ca - s * z * sa, sub(scale(u, ca), scale(a, s * sa))];
   }
   const w = sub(v, scale(u, p.majorRadius));
   const wl = norm(w);

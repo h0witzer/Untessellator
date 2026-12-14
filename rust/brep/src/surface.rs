@@ -34,7 +34,7 @@ impl Frame {
         Ok(Frame { c, x, y: cross(z, x), z })
     }
     /// The point's coordinates in the frame.
-    fn local(&self, p: V3) -> V3 {
+    pub fn local(&self, p: V3) -> V3 {
         let d = sub(p, self.c);
         [dot(d, self.x), dot(d, self.y), dot(d, self.z)]
     }
