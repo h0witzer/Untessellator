@@ -1,7 +1,7 @@
 //! Edges as written and the faces' boundary loops in their parameters, shared by the checks and the tessellator.
 //!
 //! An edge is evaluated at t in [0, 1]: a B-spline edge on its curve, with each face's (u, v) its written pcurve at
-//! the same t; an exact edge (a LINE or CIRCLE in the file, which a reader takes from v0 to v1 the circle's way round)
+//! the same t; an exact edge (a LINE, CIRCLE or ELLIPSE in the file, which a reader takes from v0 to v1 its way round)
 //! along that line or arc, with each face's (u, v) the surface point nearest it, in the turn its in-memory pcurve
 //! gives (the reader projects it; the face path's own pcurve only picks the turn).
 //!
@@ -14,7 +14,7 @@ use crate::model::{Exact, Solid};
 use crate::watch::{Stop, Watch};
 use std::f64::consts::TAU;
 
-/// An exact edge's parameter range along its line (distance) or circle (angle), from v0 to v1.
+/// An exact edge's parameter range along its line (distance) or circle or ellipse (angle), from v0 to v1.
 #[derive(Clone, Copy, Debug)]
 pub struct Range {
     pub a0: f64,
@@ -40,7 +40,7 @@ impl<'s> Edges<'s> {
                 let (p0, p1) = (solid.points[e.v0], solid.points[e.v1]);
                 let a0 = ex.angle(p0);
                 let mut a1 = ex.angle(p1);
-                if let Exact::Circle { .. } = ex {
+                if let Exact::Circle { .. } | Exact::Ellipse { .. } = ex {
                     if e.v0 == e.v1 {
                         a1 = a0 + TAU;
                     } else {
@@ -118,7 +118,7 @@ impl<'s> Edges<'s> {
         let edge = &self.solid.edges[e];
         let n0 = match (&edge.exact, self.range[e]) {
             (Some(Exact::Line { .. }), _) => 1,
-            (Some(Exact::Circle { .. }), Some(r)) => ((r.a1 - r.a0).abs() / (TAU / 16.0)).ceil().max(2.0) as usize,
+            (Some(Exact::Circle { .. } | Exact::Ellipse { .. }), Some(r)) => ((r.a1 - r.a0).abs() / (TAU / 16.0)).ceil().max(2.0) as usize,
             _ => edge.spline.as_ref().map_or(1, |c| (2 * c.spans()).clamp(2, 64)),
         };
         let faces: Vec<(usize, bool)> = self.uses[e].clone();

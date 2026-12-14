@@ -188,6 +188,8 @@ pub enum Exact {
     Line { o: V3, d: V3 },
     /// round n from x: c + r (cos a x + sin a (n x x))
     Circle { c: V3, n: V3, x: V3, y: V3, r: f64 },
+    /// round n from x: c + ra cos t x + rb sin t (n x x), t the eccentric angle (STEP's parameter)
+    Ellipse { c: V3, x: V3, y: V3, ra: f64, rb: f64 },
 }
 
 impl Exact {
@@ -200,9 +202,10 @@ impl Exact {
                 let _ = n;
                 comb(*c, r * a.cos(), *x, r * a.sin(), *y)
             }
+            Exact::Ellipse { .. } => self.at_angle(self.angle(p)),
         }
     }
-    /// A circle's angle of a point.
+    /// A circle's angle of a point; an ellipse's eccentric angle of its nearest point (in (-pi, pi]).
     pub fn angle(&self, p: V3) -> f64 {
         match self {
             Exact::Circle { c, x, y, .. } => {
@@ -210,12 +213,33 @@ impl Exact {
                 dot(q, *y).atan2(dot(q, *x))
             }
             Exact::Line { o, d } => dot(sub(p, *o), *d),
+            Exact::Ellipse { c, x, y, ra, rb } => {
+                // Newton on (E(t) - q) . E'(t) = 0 in the ellipse's plane, from the point's own eccentric angle
+                let q = sub(p, *c);
+                let (u, v) = (dot(q, *x), dot(q, *y));
+                let mut t = (v / rb).atan2(u / ra);
+                for _ in 0..30 {
+                    let (s, k) = t.sin_cos();
+                    let g = (ra * ra - rb * rb) * s * k - u * ra * s + v * rb * k;
+                    let h = (ra * ra - rb * rb) * (k * k - s * s) - u * ra * k - v * rb * s;
+                    if h == 0.0 {
+                        break;
+                    }
+                    let step = g / h;
+                    t -= step;
+                    if step.abs() < 1e-15 {
+                        break;
+                    }
+                }
+                (t.sin()).atan2(t.cos())
+            }
         }
     }
     pub fn at_angle(&self, a: f64) -> V3 {
         match self {
             Exact::Circle { c, x, y, r, .. } => comb(*c, r * a.cos(), *x, r * a.sin(), *y),
             Exact::Line { o, d } => add(*o, scale(*d, a)),
+            Exact::Ellipse { c, x, y, ra, rb } => comb(*c, ra * a.cos(), *x, rb * a.sin(), *y),
         }
     }
 }
@@ -313,9 +337,6 @@ impl Solid {
                 if e.degenerate {
                     return Err(format!("edge {ei}: a degenerate edge (not judged yet)"));
                 }
-                if matches!(&e.exact, Some(ExactIn { ellipse: Some(_), .. })) {
-                    return Err(format!("edge {ei}: an ellipse (not judged yet)"));
-                }
                 let spline = e.curve.as_ref().map(curve3).transpose().map_err(|x| format!("edge {ei}: {x}"))?;
                 let exact = match &e.exact {
                     Some(ExactIn { line: Some(l), .. }) => Some(Exact::Line { o: l.o, d: unit(l.d) }),
@@ -323,6 +344,14 @@ impl Solid {
                         let n = unit(c.n);
                         let x = unit(sub(c.x, scale(n, dot(c.x, n))));
                         Some(Exact::Circle { c: c.c, n, x, y: cross(n, x), r: c.r })
+                    }
+                    Some(ExactIn { ellipse: Some(c), .. }) => {
+                        if !(c.a > 0.0 && c.b > 0.0) {
+                            return Err(format!("edge {ei}: an ellipse of radii {} and {}", c.a, c.b));
+                        }
+                        let n = unit(c.n);
+                        let x = unit(sub(c.x, scale(n, dot(c.x, n))));
+                        Some(Exact::Ellipse { c: c.c, x, y: cross(n, x), ra: c.a, rb: c.b })
                     }
                     _ => None,
                 };

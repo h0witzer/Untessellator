@@ -18,7 +18,7 @@
  */
 
 import { distNormal, projectOnto, unfoldChain, interpolateChain, unit, sub, add, dot, scale, norm, cross,
-  tangentLocus, ontoLocus, cornerOnLocus, exactCurve, revolvedCircle, onCurve } from '../geometry.js';
+  tangentLocus, ontoLocus, cornerOnLocus, exactCurve, revolvedCircle, onCurve, planeSection, ellipseAngle, ellipseFollows } from '../geometry.js';
 import { meshTopology, BODY_STRIDE } from '../mesh.js';
 import { BUILD, flagsOf, ssiArcs, tangentPinches, facetArc, arcCrosses, bulgeVolume, EXACT_EDGE_TOL, CONTACT_TOL } from '../build.js';
 import { AnalyticSurface, ANALYTIC } from '../../subd/analytic.js';
@@ -31,7 +31,8 @@ const bump = (info, k, n = 1) => { info[k] = (info[k] ?? 0) + n; };
 // ── edge curves ───────────────────────────────────────────────────────────────────────────────────────────────
 //
 // An edge runs from vertex v0 to v1 over t in [0, 1]: a line (o + t len d), a circle (c + r (cos t span x + sin t span
-// y), round n), or a B-spline ({p, knots flat on [0, 1], poles}). at(t) its point.
+// y), round n), an ellipse (c + a cos w x + b sin w y at eccentric angle w = t0 + t span, round n, x its major axis) or
+// a B-spline ({p, knots flat on [0, 1], poles}). at(t) its point.
 
 function lineEdge(p0, p1) {
   const d = sub(p1, p0), L = norm(d);
@@ -41,6 +42,10 @@ function lineEdge(p0, p1) {
 
 function circleEdge(c, n, x, r, span) {
   return { kind: 'circle', circle: { c, n, x, y: cross(n, x), r, span } };
+}
+
+function ellipseEdge(c, n, x, a, b, t0, span) {
+  return { kind: 'ellipse', ellipse: { c, n, x, y: cross(n, x), a, b, t0, span } };
 }
 
 /** A B-spline edge through pts (closed: back to pts[0], tangent there) as build.js chainEdge builds it. */
@@ -70,6 +75,10 @@ function at(e, t) {
   if (e.kind === 'circle') {
     const { c, x, y, r, span } = e.circle, a = t * span;
     return add(c, add(scale(x, r * Math.cos(a)), scale(y, r * Math.sin(a))));
+  }
+  if (e.kind === 'ellipse') {
+    const { c, x, y, a, b, t0, span } = e.ellipse, w = t0 + t * span;
+    return add(c, add(scale(x, a * Math.cos(w)), scale(y, b * Math.sin(w))));
   }
   return curveAt(e.curve, t)[0];
 }
@@ -313,13 +322,21 @@ export function buildTopo(eng, mesh, surfaces, { facetLabels = null, only = null
           const known = locus?.circle ? { circle: { ...locus.circle, x: unit(sub(clean[0], locus.circle.c)) } }
             : locus ? null : revolvedCircle(ss[0], ss[1], clean[0], scaleLen);
           if (known && onCurve(known, ring, tolE)) {
-            rec = exactEdge(known, ring, closed, p0, p1);
+            rec = exactEdge(known, ring, closed, p0, p1, tolE);
             if (rec) { ex = known; bump(info, 'edges_from_surfaces'); }
+          }
+          // a plane through a cylinder or a cone: the ellipse they cut, from the surfaces, ahead of any line or circle
+          // through the chain (a circle within the tolerance of an ellipse still misses it: where two edges meet
+          // tangent, as a plane's edges on a cylinder and a sphere closing it, that moved their crossing 1000 times as
+          // far along them and the loop crossed itself: 00126686_0)
+          if (!ex && !locus) {
+            const E = planeSection(ss[0], ss[1], tolE);
+            if (E && onCurve(E, ring, tolE)) { rec = exactEdge(E, ring, closed, p0, p1, tolE); if (rec) { ex = E; bump(info, 'edges_from_surfaces'); } }
           }
           if (!ex) ex = exactCurve(ring, tolE);
         }
-        if (!rec && ex) rec = exactEdge(ex, ring, closed, p0, p1);
-        if (rec) bump(info, rec.kind === 'line' ? 'edges_line' : 'edges_circle');
+        if (!rec && ex) rec = exactEdge(ex, ring, closed, p0, p1, tolE);
+        if (rec) bump(info, `edges_${rec.kind}`);
         else rec = splineEdge(clean, closed);
       }
     } catch {
@@ -416,8 +433,20 @@ export function buildTopo(eng, mesh, surfaces, { facetLabels = null, only = null
 }
 
 /** An exact line or circle edge from v0 (p0) to v1 (p1) following the chain's direction (build.js exactEdge). */
-function exactEdge(ex, pts, closed, p0, p1) {
+function exactEdge(ex, pts, closed, p0, p1, tol = 0) {
   if (ex.line) return closed ? null : lineEdge(p0, p1);
+  if (ex.ellipse) {
+    // from p0's eccentric angle round n the way pts[1] lies (else n turned over, which turns the angles), to p1's
+    let E = ex.ellipse;
+    const from = (E) => { const w0 = ellipseAngle(E, p0), d = ellipseAngle(E, pts[1]) - w0; return [w0, ((d % TAU) + TAU) % TAU]; };
+    let [w0, d1] = from(E);
+    if (d1 > Math.PI) { E = { ...E, n: scale(E.n, -1) }; [w0, d1] = from(E); }
+    let span = closed ? TAU : ((ellipseAngle(E, p1) - w0) % TAU + TAU) % TAU;
+    if (!(span > 1e-9)) return null;
+    // (pts the chain's ring, a closed one ending on its first point)
+    if (!ellipseFollows(E, w0, span, pts, tol)) return null;
+    return ellipseEdge(E.c, unit(E.n), E.x, E.a, E.b, w0, span);
+  }
   let { c, n, x } = ex.circle;
   const angle = (q, nn) => {
     const w = sub(q, c), y = cross(nn, x);
@@ -437,6 +466,7 @@ function samplesOf(e, scaleLen) {
   let n;
   if (e.kind === 'line') n = 8;
   else if (e.kind === 'circle') n = Math.max(8, Math.ceil(e.circle.span / (Math.PI / 32)));
+  else if (e.kind === 'ellipse') n = Math.max(8, Math.ceil(e.ellipse.span / (Math.PI / 32)));
   else n = Math.max(8, 4 * (e.curve.poles.length - 1));
   const out = [];
   for (let k = 0; k <= n; k++) out.push({ x: at(e, k / n), t: k / n });
@@ -498,6 +528,7 @@ function assemble(mesh, { points, edges, faces, info, scaleLen }) {
     const o = { v0: e.v0, v1: e.v1, curve: null, exact: null, pcurves: pcs[ei], bound: e.bound, a: e.a, b: e.b };
     if (e.kind === 'line') o.exact = { line: { o: e.line.o, d: e.line.d, len: e.line.len } };
     else if (e.kind === 'circle') o.exact = { circle: { c: e.circle.c, n: e.circle.n, r: e.circle.r, x: e.circle.x } };
+    else if (e.kind === 'ellipse') o.exact = { ellipse: { c: e.ellipse.c, n: e.ellipse.n, x: e.ellipse.x, a: e.ellipse.a, b: e.ellipse.b } };
     else o.curve = e.curve;
     if (e.seam) {
       // (a natural face's seams are made with the build's own face, which unify's copies stand in for: by label)
@@ -816,6 +847,9 @@ function splitEdge(ei, t, ctx) {
     if (e.kind === 'circle') {
       const { c, n, r } = e.circle;
       Object.assign(e, circleEdge(c, n, unit(sub(X, c)), r, TAU));
+    } else if (e.kind === 'ellipse') {
+      const { c, n, x, a, b, t0, span } = e.ellipse;
+      Object.assign(e, ellipseEdge(c, n, x, a, b, t0 + t * span, TAU));
     } else if (e.kind === 'spline') {
       const [l, r] = splitSpline(cubic(e.curve), t);
       e.curve = joinSplines(r, l, 1 - t);
@@ -832,6 +866,10 @@ function splitEdge(ei, t, ctx) {
     const { c, n, x, r, span } = e.circle;
     first = circleEdge(c, n, x, r, t * span);
     second = circleEdge(c, n, unit(sub(X, c)), r, (1 - t) * span);
+  } else if (e.kind === 'ellipse') {
+    const { c, n, x, a, b, t0, span } = e.ellipse;
+    first = ellipseEdge(c, n, x, a, b, t0, t * span);
+    second = ellipseEdge(c, n, x, a, b, t0 + t * span, (1 - t) * span);
   } else {
     const [l, r] = splitSpline(cubic(e.curve), t);
     first = { kind: 'spline', curve: l }; second = { kind: 'spline', curve: r };
@@ -1310,6 +1348,17 @@ function joinEdges(points, edges, faces, lin, ang) {
         const da = unit(sub(points[v], points[a])), db = unit(sub(points[b], points[v]));
         if (norm(cross(da, db)) > ang || dot(da, db) <= 0) continue;
         rec = lineEdge(points[a], points[b]);
+      } else if (ei.kind === 'ellipse') {
+        // each piece run a -> v -> b (one run backwards: n turned over, its angles negated)
+        const fwd = (E, along) => (along ? E : { ...E, n: scale(E.n, -1), y: scale(E.y, -1), t0: -(E.t0 + E.span) });
+        const Ei = fwd(ei.ellipse, ei.v1 === v), Ej = fwd(ej.ellipse, ej.v0 === v);
+        if (norm(sub(Ei.c, Ej.c)) > lin || Math.abs(Ei.a - Ej.a) > lin || Math.abs(Ei.b - Ej.b) > lin) continue;
+        if (dot(Ei.n, Ej.n) <= 0 || norm(cross(Ei.n, Ej.n)) > ang || dot(Ei.x, Ej.x) <= 0 || norm(cross(Ei.x, Ej.x)) > ang) continue;
+        const gapW = (((Ej.t0 - (Ei.t0 + Ei.span)) % TAU) + TAU) % TAU;
+        if (Math.min(gapW, TAU - gapW) > ang) continue;
+        const span = Ei.span + Ej.span;
+        if (span > TAU + 1e-9) continue;
+        rec = ellipseEdge(Ei.c, Ei.n, Ei.x, Ei.a, Ei.b, Ei.t0, a === b ? TAU : span);
       } else {
         const ci = ei.circle, cj = ej.circle;
         if (norm(sub(ci.c, cj.c)) > lin || Math.abs(ci.r - cj.r) > lin || norm(cross(ci.n, cj.n)) > ang) continue;

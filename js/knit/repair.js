@@ -675,13 +675,16 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
     // flags that the whole build still fails on, and its facets then go elsewhere: mesh_clean on 00002299_000)
     // Undone, the method that left the least breakage over every place is tried on them all alike (00003456_007:
     // its places chose apart and the whole build got worse; built from the mesh's points it was recreated, every
-    // flag left a face off its area)
-    const undo = (was) => {
+    // flag left a face off its area). Undone means back to the build before them, its problems with it: the best
+    // build so far can be another (a whole-part retry graded better and not kept), and its problems then pointed the
+    // B-splines and facets at faces the build in hand does not flag (00005260_009: faces 5 and 108 from the plain
+    // retry, then nothing at all, where the facet build flagged 6, 19, 66, 79, 80 and 111)
+    const before = { probs, base, asGroups: lastAsGroups };
+    const undo = () => {
       variantOf.clear();
       for (const [g, v] of prevVariants) variantOf.set(g, v);
-      probs = was.probs;
-      base = was.base ?? Infinity;
-      lastAsGroups = was.asGroups ?? lastAsGroups;
+      ({ probs, base } = before);
+      lastAsGroups = before.asGroups;
       lastJudged = chosen();
     };
     let done = false;
@@ -691,13 +694,13 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
       if (best === was) {
         bump(info, 'progressive_methods_undone');
         debug?.('  methods undone');
-        undo(was);
+        undo();
         if (uniform && !timeUp()) {
           for (const p of places) for (const g of uniform.wide ? p.region : p.mine) if (surfaces.has(g) && !demote.has(g)) variantOf.set(g, uniform.v);
           debug?.(`  every place ${uniform.wide ? 'wide ' : ''}${uniform.v}`);
           if (chosen() !== lastJudged) {
             done = judge('one method');
-            if (!done && best === was) { bump(info, 'progressive_methods_undone'); undo(was); }
+            if (!done && best === was) { bump(info, 'progressive_methods_undone'); undo(); }
             else bump(info, `progressive_uniform_${uniform.v}`);
           }
         }

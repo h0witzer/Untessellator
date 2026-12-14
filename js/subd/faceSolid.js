@@ -18,7 +18,7 @@
 import { fitGroup, splitNormals, meshNormals, FIT } from './faceFit.js';
 import { Surface, nzBasis } from '../nurbs.js';
 import { AnalyticSurface, ANALYTIC } from './analytic.js';
-import { projectOnto, tangentLocus, ontoLocus, exactCurve, distNormal } from '../knit/geometry.js';
+import { projectOnto, tangentLocus, ontoLocus, exactCurve, distNormal, planeSection, ellipseAngle, ellipseAt, ellipseFollows, onCurve } from '../knit/geometry.js';
 
 const sub = (a, b) => a.map((x, i) => x - b[i]);
 const dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
@@ -726,8 +726,12 @@ export function faceSolid(vertices, triangles, labels, { scale = null, tol = FIT
     }
     dense.push(L0[L0.length - 1]);
     // a tangent pair's contact line or circle is its edge as it stands (its points are on both surfaces only to the
-    // tangency's own tolerance, 1e-7 of the part, which a 1e-9 test of the points refused: 64 of 8 parts' borders)
-    const ex = locus ? (locus.line ? { line: locus.line } : { circle: { ...locus.circle } }) : exactCurve(dense, EXACT_TOL);
+    // tangency's own tolerance, 1e-7 of the part, which a 1e-9 test of the points refused: 64 of 8 parts' borders);
+    // a plane through a cylinder or a cone the ellipse they cut, ahead of a line or circle through the points (the
+    // knitter's rule: a circle near an ellipse still misses it)
+    const conic = locus ? null : planeSection(s1, s2, EXACT_TOL);
+    const ex = locus ? (locus.line ? { line: locus.line } : { circle: { ...locus.circle } })
+      : conic && onCurve(conic, dense, EXACT_TOL) ? conic : exactCurve(dense, EXACT_TOL);
     if (ex) {
       // the arc's way round: from the first point through the border's own points (a circle's normal turned to it)
       if (ex.circle) {
@@ -740,6 +744,18 @@ export function faceSolid(vertices, triangles, labels, { scale = null, tol = FIT
         const N = ccw ? n : n.map((v) => -v), Y = cross(N, x0);
         ch.exactSpan = span;
         ch.sample = (t) => add3(C, add3(scale3(x0, r * Math.cos(t * span)), scale3(Y, r * Math.sin(t * span))));
+      } else if (ex.ellipse) {
+        // the same way round, by eccentric angle from the first point (the normal turned over turns the angles)
+        const TAU = 2 * Math.PI, E0 = ex.ellipse;
+        const rel = (E, x) => { const a = ellipseAngle(E, x) - ellipseAngle(E, pts[0]); return ((a % TAU) + TAU) % TAU; };
+        const mid = rel(E0, pts[Math.max(1, pts.length >> 1)]), end = closedLoop ? TAU : rel(E0, points[ch.v1]);
+        const ccw = closedLoop ? rel(E0, pts[1]) < Math.PI : mid < end;
+        const E = ccw ? E0 : { ...E0, n: E0.n.map((v) => -v) }, t0 = ellipseAngle(E, pts[0]);
+        const span = closedLoop ? TAU : ccw ? end : TAU - end;
+        ch.exact = { ellipse: { c: E.c, n: E.n, x: E.x, a: E.a, b: E.b } };
+        ch.exactSpan = span;
+        ch.exactT0 = t0;
+        ch.sample = (t) => ellipseAt(E, t0 + t * span);
       } else {
         const a = points[ch.v0], d = sub(points[ch.v1], a), L = len(d);
         ch.exact = { line: { o: a, d: unit3(d), len: L } };
@@ -750,14 +766,20 @@ export function faceSolid(vertices, triangles, labels, { scale = null, tol = FIT
       // refused 56 good circles)
       const on = (x) => {
         if (ch.exact.line) { const { o, d, len: L } = ch.exact.line, t = Math.max(0, Math.min(L, dot(sub(x, o), d))); return len(sub(x, add3(o, scale3(d, t)))); }
+        if (ch.exact.ellipse) {
+          const E = ch.exact.ellipse, w = ellipseAngle(E, x), a = (((w - ch.exactT0) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+          if (a <= ch.exactSpan + 1e-9) return len(sub(x, ellipseAt(E, w)));
+          return Math.min(len(sub(x, ch.sample(0))), len(sub(x, ch.sample(1))));
+        }
         const { c: C, n: N, r, x: X0 } = ch.exact.circle, Y = cross(N, X0), d = sub(x, C), z = dot(d, N), rad = sub(d, scale3(N, z));
         let a = Math.atan2(dot(rad, Y), dot(rad, X0));
         if (a < 0) a += 2 * Math.PI;
         if (a <= ch.exactSpan + 1e-9) return Math.hypot(len(rad) - r, z);
         return Math.min(len(sub(x, ch.sample(0))), len(sub(x, ch.sample(1))));
       };
-      if (dense.every((x) => on(x) <= absTol)) return;
-      delete ch.exact; delete ch.sample; delete ch.exactSpan;
+      // (and an ellipse's arc no longer between neighbouring points than a half-turn: knit/geometry.js ellipseFollows)
+      if (dense.every((x) => on(x) <= absTol) && (!ch.exact.ellipse || ellipseFollows(ch.exact.ellipse, ch.exactT0, ch.exactSpan, dense, absTol))) return;
+      delete ch.exact; delete ch.sample; delete ch.exactSpan; delete ch.exactT0;
     }
     // a general intersection: points onto both between the border's, until the curve through them is within
     // EXACT_TOL of both surfaces between them (four halvings at most)

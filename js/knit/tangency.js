@@ -30,7 +30,8 @@
  *   plane - cone         the apex on the plane; the plane's normal at the sine of the half-angle to the axis
  *   coaxial pairs        cylinder, cone, torus, sphere and planes square to the axis, about one shared line:
  *                        their profiles in (rho, z) tangent (a line at distance r from a circle's centre, two
- *                        circles r1 + r2 or |r1 - r2| apart)
+ *                        circles r1 + r2 or |r1 - r2| apart); a sphere's centre held on the other's axis (a sphere
+ *                        meets a cylinder or a cone smoothly along a border only there)
  *   cylinder - torus     a pipe's straight run into its bend: the axis square to the torus's, in its spine plane, the
  *                        major radius from its centre; the radius the torus's minor radius
  *
@@ -159,7 +160,19 @@ function pairEquations(k1, p1, k2, p2, turns1, turns2, coaxial) {
       if (!best || g < best.g) best = { i, j, sg: s.sg, g };
     }));
     if (!best) return { why: 'profiles' };
-    return { eqs: [{ f: (q1, q2) => { const [oo, dd] = frame(q1, q2); return profileGap(profile(k1, q1, oo, dd)[best.i], profile(k2, q2, oo, dd)[best.j], best.sg); } }] };
+    const eqs = [{ f: (q1, q2) => { const [oo, dd] = frame(q1, q2); return profileGap(profile(k1, q1, oo, dd)[best.i], profile(k2, q2, oo, dd)[best.j], best.sg); } }];
+    // a sphere against a revolved surface: its centre on the axis (across it, in the axis's frame at the start), which
+    // the profile, drawn about the centre, takes as given
+    const si = k1 === 'sphere' ? 1 : k2 === 'sphere' ? 2 : 0, kr = si === 1 ? k2 : k1;
+    if (si && REVOLVED.has(kr) && kr !== 'sphere') {
+      const [e1, e2] = frameOf(unit((si === 1 ? p2 : p1).axis));
+      const across = (e) => (q1, q2) => {
+        const [s, r] = si === 1 ? [q1, q2] : [q2, q1], d = unit(r.axis), v = sub(s.center, axisOrigin(kr, r));
+        return dot(sub(v, scale(d, dot(v, d))), e);
+      };
+      eqs.push({ f: across(e1) }, { f: across(e2) });
+    }
+    return { eqs };
   }
   if (k1 === 'plane' && k2 === 'cylinder') {
     const eqs = [];
@@ -451,7 +464,13 @@ export function solveTangency(mesh, surfaces, { sigma, accepts, pts, cfg, locks,
       const [ka, pa, kb, pb] = s1[0] !== 'plane' && s1[0] !== 'sphere' ? [s1[0], s1[1], s2[0], s2[1]] : [s2[0], s2[1], s1[0], s1[1]];
       if (REVOLVED.has(ka) && ka !== 'sphere') {
         const d = unit(pa.axis), o = axisOrigin(ka, pa);
-        if (kb === 'sphere') { const v = sub(pb.center, o); coaxial = norm(sub(v, scale(d, dot(v, d)))) <= 1e-9 * len; }
+        // a sphere touches a cylinder or a cone along a curve only about their axis (a ball end, a ball in a
+        // countersink): coaxial however far its fit sits off it; a torus either so or with the sphere on its spine (a
+        // ball closing a bent pipe), whichever its centre is nearer
+        if (kb === 'sphere') {
+          const v = sub(pb.center, o), z = dot(v, d), rho = norm(sub(v, scale(d, z)));
+          coaxial = ka !== 'torus' || rho <= 1e-9 * len || rho < Math.hypot(rho - pa.majorRadius, z);
+        }
         if (kb === 'plane' && ka !== 'cylinder') coaxial = Math.abs(Math.abs(dot(unit(pb.normal), d)) - 1) <= 1e-9;
       }
     }

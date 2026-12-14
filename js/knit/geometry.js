@@ -559,9 +559,96 @@ function profileCrossings(A, B) {
   return [[m[0] - h * u[1], m[1] + h * u[0]], [m[0] + h * u[1], m[1] - h * u[0]]];
 }
 
-/** Every point of pts on the curve {line} or {circle} within tol. */
+/**
+ * Where a plane cuts a cylinder or a cone in an ellipse, from the two surfaces alone: {ellipse: {c, n, x, a, b}},
+ * c + a cos t x + b sin t (n x x) with n the plane's normal and x its major axis (a >= b), or null where the cut is
+ * no ellipse (a plane square to the axis: a circle, revolvedCircle's; along a cylinder's axis: lines; at or below a
+ * cone's half-angle: a parabola or a hyperbola), or one too long for doubles to place within tol.
+ *
+ * With O where the axis d meets the plane, e1 the in-plane direction of d (k = e1 . d = sqrt(1 - (n . d)^2)) and e2
+ * across it, a point O + s e1 + t e2 is on
+ *   a cylinder of radius r   when (1 - k^2) s^2 + t^2 = r^2;
+ *   a cone of half-angle al  when (cos^2 al - k^2) s^2 + cos^2 al t^2 - 2 h k sin^2 al s - h^2 sin^2 al = 0, h the
+ *                            distance from the apex to O along d: an ellipse about s0 = h k sin^2 al / (cos^2 al - k^2).
+ */
+export function planeSection([k1, p1], [k2, p2], tol = 0) {
+  if (k2 === 'plane') [k1, p1, k2, p2] = [k2, p2, k1, p1];
+  if (k1 !== 'plane' || (k2 !== 'cylinder' && k2 !== 'cone') || !p1 || !p2) return null;
+  const n = unit(p1.normal), d = unit(p2.axis), nd = dot(n, d);
+  const A = k2 === 'cylinder' ? p2.axisPoint : p2.apex;
+  if (!(Math.abs(nd) > 0)) return null;
+  const O = add(A, scale(d, dot(sub(p1.origin, A), n) / nd));
+  const e1r = sub(d, scale(n, nd)), k = norm(e1r);
+  if (!(k > 0)) return null;
+  const e1 = scale(e1r, 1 / k);
+  if (k2 === 'cylinder') {
+    const r = p2.radius;
+    if (!(r > 0)) return null;
+    const a = r / Math.abs(nd);
+    // (a plane all but along the axis: an ellipse too long for doubles to place within tol is its two lines)
+    if (a * Number.EPSILON > tol) return null;
+    return { ellipse: { c: O, n, x: e1, a, b: r } };
+  }
+  const al = p2.halfAngle, c2 = Math.cos(al) ** 2, s2 = Math.sin(al) ** 2, q = c2 - k * k;
+  if (!(q > 0) || !(al > 0)) return null;
+  const h = dot(sub(O, A), d), s0 = (h * k * s2) / q;
+  const R = h * h * s2 + q * s0 * s0;
+  if (!(R > 0)) return null;
+  const a = Math.sqrt(R / q);
+  if (a * Number.EPSILON > tol) return null;
+  return { ellipse: { c: add(O, scale(e1, s0)), n, x: e1, a, b: Math.sqrt(R / c2) } };
+}
+
+/** The eccentric angle (in (-pi, pi]) of the point of ellipse E nearest q: Newton in its plane from q's own angle. */
+export function ellipseAngle(E, q) {
+  const { c, n, x, a, b } = E, y = cross(n, x), w = sub(q, c), u = dot(w, x), v = dot(w, y);
+  let t = Math.atan2(v / b, u / a);
+  for (let it = 0; it < 30; it++) {
+    const s = Math.sin(t), k = Math.cos(t);
+    const g = (a * a - b * b) * s * k - u * a * s + v * b * k, h = (a * a - b * b) * (k * k - s * s) - u * a * k - v * b * s;
+    if (h === 0) break;
+    const step = g / h;
+    t -= step;
+    if (Math.abs(step) < 1e-15) break;
+  }
+  return Math.atan2(Math.sin(t), Math.cos(t));
+}
+
+/** The point of ellipse E at eccentric angle t. */
+export function ellipseAt(E, t) {
+  const { c, n, x, a, b } = E, y = cross(n, x);
+  return add(c, add(scale(x, a * Math.cos(t)), scale(y, b * Math.sin(t))));
+}
+
+/**
+ * Whether the arc of E from eccentric angle t0 round n by span follows pts (its points in order, the first at t0 and
+ * the last at t0 + span): no segment between neighbouring points stands for more than a half-turn of the arc, the
+ * arc between them no longer than pi/2 times the segment (a semicircle's to its chord) plus tol at each end. Points
+ * on a curve are not enough: a near-degenerate ellipse (a plane all but along a cylinder's axis, 5e8 by 1.5) passes
+ * through any two points of its two near-lines, its arc between them out to its far end and back (00002313_013).
+ */
+export function ellipseFollows(E, t0, span, pts, tol = 0) {
+  const TAU = 2 * Math.PI, last = pts.length - 1;
+  const rel = (q) => { const r = (((ellipseAngle(E, q) - t0) % TAU) + TAU) % TAU; return r <= span ? r : r - span < TAU - r ? span : 0; };
+  const arc = (ta, tb) => {
+    const m = Math.max(2, Math.ceil(Math.abs(tb - ta) / (Math.PI / 64)));
+    let L = 0, p = ellipseAt(E, ta);
+    for (let k = 1; k <= m; k++) { const q = ellipseAt(E, ta + ((tb - ta) * k) / m); L += norm(sub(q, p)); p = q; }
+    return L;
+  };
+  let ta = 0;
+  for (let i = 1; i <= last; i++) {
+    const tb = i === last ? span : rel(pts[i]);
+    if (arc(ta, tb) > (Math.PI / 2) * norm(sub(pts[i], pts[i - 1])) + 2 * tol) return false;
+    ta = tb;
+  }
+  return true;
+}
+
+/** Every point of pts on the curve {line}, {circle} or {ellipse} within tol. */
 export function onCurve(ex, pts, tol) {
   if (ex.line) return pts.every((q) => lineDist(ex.line.o, ex.line.d, q) <= tol);
+  if (ex.ellipse) return pts.every((q) => norm(sub(q, ellipseAt(ex.ellipse, ellipseAngle(ex.ellipse, q)))) <= tol);
   const { c, n, r } = ex.circle;
   return pts.every((q) => { const w = sub(q, c); return Math.abs(dot(w, n)) <= tol && Math.abs(norm(sub(w, scale(n, dot(w, n)))) - r) <= tol; });
 }
