@@ -23,10 +23,10 @@ const t0 = performance.now();
 // (the face path loaded only when used: --knit-only runs in a tree without it, as main before it)
 const { hasFreeform, tryFacePath } = KNIT_ONLY ? { hasFreeform: () => false } : await import('../js/knit/facePath.js');
 const row = { stem, triangles: labels.length, groups: new Set(labels).size, freeform: hasFreeform(labels, surfaces) };
-let step = null, report = null;
+let step = null, report = null, fpFreed = [];
 if (!KNIT_ONLY && row.freeform) {
   const fp = tryFacePath(oc, { positions, labels, surfaces }, { part: stem, budgetS: DEADLINE / 3, ...judge });
-  if (fp.step) { step = fp.step; report = fp.report; } else row.face_rejected = fp.rejected;
+  if (fp.step) { step = fp.step; report = fp.report; } else { row.face_rejected = fp.rejected; fpFreed = fp.freed ?? []; }
   const fi = fp.info ?? fp.report?.info;
   row.face_info = fi ? { faces: fi.step_faces, analytic: fi.analytic_faces, fitted: fi.fitted_faces,
     splits: fi.splits?.length ?? 0, edge_tol: fi.edge_tol, edge_gaps: fi.edge_gaps, face_ms: fi.face_ms, check_ms: fi.check_ms, kernel_rounds: fi.kernel_rounds } : null;
@@ -41,7 +41,7 @@ if (!step && !FACE_ONLY) {
   if (!KNIT_ONLY && (!solid || (r?.facetArea ?? 0) > 0)) {
     const { faceAfterKnit } = await import('../js/knit/facePath.js');
     const left = DEADLINE - (performance.now() - t0) / 1000;
-    const fa = faceAfterKnit(oc, { positions, labels, surfaces }, r, { part: stem, budgetS: Math.max(30, left), triedAsPainted: row.freeform, ...judge });
+    const fa = faceAfterKnit(oc, { positions, labels, surfaces }, r, { part: stem, budgetS: Math.max(30, left), triedAsPainted: row.freeform, freed: fpFreed, ...judge });
     if (fa.step) { step = fa.step; report = fa.report; row.after_knit = fa.report.info.after_knit_how; } else row.face_after_knit = fa.rejected;
     const ai = fa.info ?? fa.report?.info;
     if (ai) row.after_knit_close = { points: ai.preview_close, area: ai.mesh_close, area_preview: ai.mesh_close_preview };

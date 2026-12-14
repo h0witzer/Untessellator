@@ -40,11 +40,13 @@ export function hasFreeform(labels, surfaces) {
   return false;
 }
 
-export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, close = false, judge = brepNow() ? 'brep' : 'occt' } = {}) {
+export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, close = false, judge = brepNow() ? 'brep' : 'occt', freed = [] } = {}) {
   // the kernel's verdict names faces (invalid, not tessellated, or off the mesh) and the solid is built again, three
   // times at most and within budgetS (the knitter's time after it is what is left): an analytic face named is fitted
-  // freely as one B-spline face of its group, a fitted one is cut where its normals turn most (faceSolidSplit)
-  const t0 = performance.now(), split = [], seen = new Set(), free = new Set(), rounds = [];
+  // freely as one B-spline face of its group, a fitted one is cut where its normals turn most (faceSolidSplit). freed:
+  // groups an earlier try freed, freed from the start (their surfaces are the same here); the rejection lists the
+  // groups freed by its end (freed) for the next try
+  const t0 = performance.now(), split = [], seen = new Set(), free = new Set(freed), rounds = [];
   let last = null;
   for (let round = 0; round < 4; round++) {
     const surfaces = free.size ? new Map([...payload.surfaces].filter(([g]) => !free.has(g))) : payload.surfaces;
@@ -67,17 +69,19 @@ export function tryFacePath(oc, payload, { part = 'Part', budgetS = Infinity, cl
     }
     if (!added || (performance.now() - t0) / 1000 > budgetS) break;
   }
-  return { rejected: last.rejected, info: last.info };
+  return { rejected: last.rejected, info: last.info, freed: [...free] };
 }
 
 /**
  * The face path as the last rung before facets. A knit whose solid has facets in it (or no solid) is tried once more
  * as one face per painted group: first the groups as painted, unless the face path already tried that, then with the
  * groups the knitter could build only as facets (knitReport.faces.demoted) fitted as B-splines instead of kept on the
- * surfaces they failed on. Returns tryFacePath's result for the first that passes, else the last rejection;
- * info.after_knit records what the knitter made and info.after_knit_how which try was taken.
+ * surfaces they failed on. A group a try freed (its analytic face named by the checker) starts every later try freed,
+ * as do those freed by the face path before the knit (freed, tryFacePath's rejection): a group's surface is the same
+ * in every try, so what failed on it once fails again. Returns tryFacePath's result for the first that passes, else
+ * the last rejection; info.after_knit records what the knitter made and info.after_knit_how which try was taken.
  */
-export function faceAfterKnit(oc, payload, knitReport, { part = 'Part', budgetS = Infinity, triedAsPainted = false, judge = brepNow() ? 'brep' : 'occt' } = {}) {
+export function faceAfterKnit(oc, payload, knitReport, { part = 'Part', budgetS = Infinity, triedAsPainted = false, freed = [], judge = brepNow() ? 'brep' : 'occt' } = {}) {
   const demoted = knitReport?.faces?.demoted;
   const was = { tier: knitReport?.tier ?? 'none', facetArea: knitReport?.facetArea ?? null };
   const tries = [];
@@ -87,15 +91,16 @@ export function faceAfterKnit(oc, payload, knitReport, { part = 'Part', budgetS 
     for (const g of demoted) s.delete(g);
     tries.push(['facet groups as B-splines', s]);
   }
-  const t0 = performance.now(), why = [];
+  const t0 = performance.now(), why = [], learned = new Set(freed);
   let last = { info: {} };
   for (const [how, surfaces] of tries) {
     const left = budgetS - (performance.now() - t0) / 1000;
     if (left <= 0) { why.push(`${how}: out of time`); break; }
-    const r = tryFacePath(oc, { ...payload, surfaces }, { part, budgetS: left, close: true, judge });
+    const r = tryFacePath(oc, { ...payload, surfaces }, { part, budgetS: left, close: true, judge, freed: [...learned] });
     const info = r.info ?? r.report?.info;
     if (info) { info.after_knit = was; info.after_knit_how = how; }
     if (r.step) return r;
+    for (const g of r.freed ?? []) learned.add(g);
     why.push(`${how}: ${r.rejected}`);
     last = r;
   }
@@ -268,7 +273,10 @@ function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close,
   if (!jr.closed) return { rejected: 'not closed', info, bad: named(jr.bad_faces ?? []) };
   if (!jr.valid) return { rejected: 'not valid', info, bad: named(jr.bad_faces ?? []) };
   if (!jr.tessellated) return { rejected: `${jr.untessellated.length} faces the kernel could not tessellate`, info, bad: named(jr.untessellated.map(([sI, f]) => [sI, f])) };
-  if (!(volErr !== null && volErr < 0.01)) return { rejected: `volume ${((volErr ?? 1) * 100).toFixed(2)}% off`, info };
+  // a volume off is no face named: the checks after it name the faces off the mesh, the mesh off the solid and (after a
+  // knit) the faces not close, so they run first and a volume off with any of them is rejected with its faces named
+  const volOff = !(volErr !== null && volErr < 0.01) ? `volume ${((volErr ?? 1) * 100).toFixed(2)}% off` : null;
+  const also = (why) => (volOff ? `${volOff}; ${why}` : why);
   // the preview on the mesh (in place of score's few points per face): the faces with points past OFF_MESH named
   const pp = preview.positions, wArea = new Float64Array(pp.length / 3);
   for (let o = 0; o < pp.length; o += 9) {
@@ -283,7 +291,7 @@ function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close,
     const bad = keyed([...faces]);
     info.off_analytic = bad.filter((k) => k.analytic).length; info.off_fitted = bad.length - info.off_analytic;
     info.off_faces = bad.map((k) => `${k.analytic ? 'analytic' : 'fitted'} ${k.label}: ${k.tris.length} tris`);
-    return { rejected: `off the mesh (${fwd.beyond} points past 1%, ${fwd.far} past 0.5% of its size)`, info, bad };
+    return { rejected: also(`off the mesh (${fwd.beyond} points past 1%, ${fwd.far} past 0.5% of its size)`), info, bad };
   }
   const nT = positions.length / 9, cen = new Float64Array(nT * 3), area = new Float64Array(nT);
   for (let t = 0; t < nT; t++) {
@@ -300,7 +308,7 @@ function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close,
     for (const t of back.beyondAt.length ? back.beyondAt : back.farAt) if (owner[t] >= 0) namedFaces.add(owner[t]);
     const bad = [...namedFaces].map((i) => fx.faceKeys[i]);
     info.uncovered_faces = bad.map((k) => `${k.analytic ? 'analytic' : 'fitted'} ${k.label}`);
-    return { rejected: `the mesh off the solid (${((100 * back.beyond) / back.total).toFixed(2)}% of its area past 1%, ${((100 * back.far) / back.total).toFixed(2)}% past 0.5% of its size)`, info, bad };
+    return { rejected: also(`the mesh off the solid (${((100 * back.beyond) / back.total).toFixed(2)}% of its area past 1%, ${((100 * back.far) / back.total).toFixed(2)}% past 0.5% of its size)`), info, bad };
   }
   const pastAt = [];
   if (close && info.mesh_close > 0.01 && info.preview_close <= 0.01) {
@@ -324,8 +332,9 @@ function attemptBrep(fx, info, { positions, labels, oriented, surfaces }, close,
     // named as the other verdicts name faces, so the next round fits them freely: the fewest faces whose share of what
     // is past CLOSE, largest first, brings each side under its 1% (a found surface that strays from its own group)
     const bad = closeFaces(fx, preview, fwd, back, pastAt, area, wArea, info, positions.length / 9);
-    return { rejected: `not close enough to replace facets (${(100 * info.preview_close).toFixed(1)}% of its points and ${(100 * info.mesh_close).toFixed(1)}% of the mesh's area past ${CLOSE * 100}% of its size)`, info, bad };
+    return { rejected: also(`not close enough to replace facets (${(100 * info.preview_close).toFixed(1)}% of its points and ${(100 * info.mesh_close).toFixed(1)}% of the mesh's area past ${CLOSE * 100}% of its size)`), info, bad };
   }
+  if (volOff) return { rejected: volOff, info };
   const report = { ...fx.report, closed: true, valid: true, vol_err: volErr, free_edges: 0,
     secs: Math.round((performance.now() - t0) / 100) / 10, info };
   return { step: fx.step, report, shape: null, preview };
