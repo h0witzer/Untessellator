@@ -8,6 +8,7 @@
 
 pub mod boundary;
 pub mod check;
+pub mod field;
 pub mod math;
 pub mod model;
 pub mod nurbs;

@@ -140,6 +140,8 @@ pub fn check_solid(s: usize, edges: &Edges, polys: &[Vec<Poly>], watch: &Watch) 
     }
 
     // geometry: each edge's ends on its vertices, the edge on its faces, its written pcurves on it
+    // (each edge's farthest from its faces, measured)
+    let mut edge_dev = vec![0.0f64; solid.edges.len()];
     for (e, edge) in solid.edges.iter().enumerate() {
         watch.tick(8)?;
         let (p0, p1) = (solid.points[edge.v0], solid.points[edge.v1]);
@@ -184,6 +186,7 @@ pub fn check_solid(s: usize, edges: &Edges, polys: &[Vec<Poly>], watch: &Watch) 
                     worst_d = worst_d.max(d);
                 }
                 watch.tick(check.len() as u32)?;
+                edge_dev[e] = edge_dev[e].max(worst_d);
                 bump(0, worst_d);
                 if worst_d > tol {
                     c.add("edge_off_face", Some(f), Some(e), None, worst_d, tol);
@@ -240,7 +243,10 @@ pub fn check_solid(s: usize, edges: &Edges, polys: &[Vec<Poly>], watch: &Watch) 
         }
         let uses: Vec<Vec<(usize, bool)>> = face.loops.iter().map(|l| l.uses.iter().map(|u| (u.e, u.fwd)).collect()).collect();
         let seam_edge = |e: usize| solid.edges[e].seam.is_some();
-        loops_in_parameters(&mut c, f, face.sense, &face.surf, ps, &uses, &seam_edge, tol, watch)?;
+        // an edge crossing the one before it at their vertex, proved on the other's surface (field.rs): sampling
+        // misses one inside the first chord
+        let proved = crate::field::corner_crossings(edges, f, tol, &edge_dev, watch)?;
+        loops_in_parameters(&mut c, f, face.sense, &face.surf, ps, &uses, &seam_edge, tol, proved, watch)?;
         let projected = |e: usize| !solid.edges[e].written_pcurves();
         cone_side(&mut c, f, &face.surf, ps, &uses, &projected, tol);
     }
@@ -371,6 +377,7 @@ fn loops_in_parameters(
     faces_loops: &[Vec<(usize, bool)>],
     seam_edge: &dyn Fn(usize) -> bool,
     tol: f64,
+    proved_overshoot: f64,
     watch: &Watch,
 ) -> Result<(), Stop> {
     if ps.is_empty() {
@@ -421,7 +428,7 @@ fn loops_in_parameters(
         let mut self_cross = vec![0usize; scaled.len()];
         let mut cross_pairs = 0usize;
         let mut at_vertex = 0usize;
-        let mut overshoot = 0.0f64;
+        let mut overshoot = proved_overshoot;
         for (a, b) in crate::boundary::crossings(&scaled, watch)? {
             match crate::boundary::hook(&scaled, ps, a, b, tol) {
                 // inside the vertex's tolerance sphere: no defect
