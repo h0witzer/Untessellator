@@ -345,6 +345,7 @@ export function facetFallback(oc, mesh, shape, state, info = {}, deadline = Infi
 // while they are tried (buildTopo's only, judged by regionProblems). Each pass:
 //   1. edge methods: each other method (VARIANTS) on each place's groups, then on them and their neighbours; each
 //      place keeps the one that leaves the least area to facets, and a whole build judges them (undone if no better);
+//      a group on a plain method takes the groups the shared step made meet it exactly with it (withSets, below);
 //   2. B-splines (SPLINE): the patches step 3 would make facets, each as one B-spline fitted to its own triangles,
 //      grown round by round as the facets are; a whole build judges them (undone if no better);
 //   3. facets for what that build still flags, grown round by round by the neighbours they break; a whole build
@@ -444,7 +445,7 @@ function facetize(labels, surfaces, demote) {
  * the share of the area past which facets are not worth it (knitSolid: the planar tier's), where recovery stops.
  */
 export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfaces, info = {}, deadline = Infinity, onProgress = null,
-  { methodsMs = Infinity, maxFacetArea = Infinity, lastChance = deadline } = {}) {
+  { methodsMs = Infinity, maxFacetArea = Infinity, lastChance = deadline, bound = null, absorbed = null } = {}) {
   const t0 = now();
   let builds = 1;                              // the build that failed, then every trial and whole build here
   const labels = state.labels;
@@ -468,7 +469,33 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
     const sf = new Map(surfaces);
     for (const [g, v] of vOf) if (plainish(v) && plainSurfaces.has(g) && !dem.has(g)) sf.set(g, plainSurfaces.get(g));
     for (const [g, s] of spl) if (!dem.has(g)) sf.set(g, s);
+    // a group on its neighbour's surface stays on it, plain or not: one face (axes.js absorbCoincident)
+    if (absorbed) for (const [g, h] of absorbed) if (!dem.has(g) && !dem.has(h) && !spl.has(g) && !spl.has(h)) sf.set(g, sf.get(h));
     return sf;
+  };
+  // Groups the shared step made meet exactly (bound: its tangent pairs and a group on its neighbour's surface) go to
+  // their plain fits together. A plain group beside a snapped partner meets it nearly, not exactly, tangent, and their
+  // edge is ill-conditioned: torus 96 plain beside plane 31 snapped, 8e-8 from tangent, gave two edges of the next
+  // face crossing at their corner, which OCCT read back as a self-intersecting wire (00005134_007). So a group given
+  // a plain method takes its whole set with it (through the partners' partners: a partner moved to its plain fit is
+  // off its own partners in turn), each member keeping its own choice of ssi's curves or the mesh's points. Facets and
+  // B-splines are no longer on the surfaces the step related, and end a set there.
+  const PLAIN_OF = { mesh_clean: 'mesh_plain' };
+  const withSets = (vOf, dem, spl) => {
+    if (!bound?.size) return vOf;
+    let out = null;
+    const queue = [...vOf].filter(([g, v]) => plainish(v) && !dem.has(g)).map(([g]) => g);
+    const seen = new Set(queue);
+    for (let i = 0; i < queue.length; i++) for (const h of bound.get(queue[i]) ?? []) {
+      if (seen.has(h) || dem.has(h) || spl.has(h)) continue;
+      seen.add(h);
+      queue.push(h);
+      const v = vOf.get(h);
+      if (plainish(v)) continue;
+      out ??= new Map(vOf);
+      out.set(h, PLAIN_OF[v] ?? 'plain');
+    }
+    return out ?? vOf;
   };
   // a group's B-spline, fitted once to its own triangles; null when it has too few, is one already, or no single map
   // of it holds its vertices within SPLINE.TOL
@@ -520,7 +547,8 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
   // a trial of one region: its analytic faces built alone with the choices so far plus the trial's. Facets stay
   // out (a plane through its own corners needs no check): the edges to them are the chords they make.
   let trialSecs = 0, wholeSecs = 0;          // the last trial's and whole build's time: what the next ones will cost
-  const trial = (region, vOf, dem, spl = splined) => {
+  const trial = (region, vOf0, dem, spl = splined) => {
+    const vOf = withSets(vOf0, dem, spl);
     const { lab, sf, facetLabels, base } = facetize(labels, surfacesFor(vOf, dem, spl), dem);
     const only = new Set([...region].filter((g) => !dem.has(g)));
     if (!only.size) return { probs: {}, n: 0, base };
@@ -545,11 +573,12 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
     try { return wholeBuild(); } finally { wholeSecs = now() - t1; }
   };
   const wholeBuild = () => {
-    const { lab, sf, facetLabels, base } = facetize(labels, surfacesFor(variantOf, demote), demote);
+    const vOf = withSets(variantOf, demote, splined);
+    const { lab, sf, facetLabels, base } = facetize(labels, surfacesFor(vOf, demote), demote);
     const work = mesh.withLabels(lab);
     bump(info, 'progressive_builds');
     onProgress?.({ builds: ++builds, ok: false });
-    const r = buildTopo(oc, work, sf, { facetLabels, variantOf: variantOf.size ? variantOf : null, topo: topoFor(work, facetLabels, demote), ssiCache });
+    const r = buildTopo(oc, work, sf, { facetLabels, variantOf: vOf.size ? vOf : null, topo: topoFor(work, facetLabels, demote), ssiCache });
     const checked = score(oc, r.shape, work, { bulge: r.bulge });
     if (checked.round_trip) bump(info, 'round_trip_faces', checked.round_trip);   // faces a STEP round trip lost (build.js score)
     const probs = patchProblems(oc, r.shape, r.faceOf, lab, r.ratios, checked.analyzers, { offFaces: checked.offFaces });
@@ -563,7 +592,7 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
     const groupOf = new Map();
     if (facetLabels) for (let t = 0; t < lab.length; t++) if (lab[t] >= base) groupOf.set(lab[t], labels[t]);
     const asGroups = Object.fromEntries(Object.entries(probs).map(([k, v]) => [k, new Set([...v].map((x) => groupOf.get(x) ?? x))]));
-    return { g, sc, shape: r.shape, probs, asGroups, base, arcs: r.info.facet_arcs ?? 0 };
+    return { g, sc, shape: r.shape, probs, asGroups, base, arcs: r.info.facet_arcs ?? 0, setGroups: vOf.size - variantOf.size };
   };
 
   const timeUp = () => now() > deadline;
@@ -856,6 +885,7 @@ export function progressiveRecovery(oc, mesh, state, shape, surfaces, plainSurfa
   info.progressive_secs = Math.round((now() - t0) * 10) / 10;
   if (best.arcs) info.progressive_facet_arcs = best.arcs;
   if (best.variants.size) info.progressive_variant_groups = best.variants.size;
+  if (best.setGroups) info.progressive_set_groups = best.setGroups;    // groups plain with a partner (withSets)
   // the B-spline fallback's groups in the best build, with their share of the area
   let sa = 0;
   for (let t = 0; t < labels.length; t++) if (best.splined.has(labels[t])) sa += mesh.area[t];

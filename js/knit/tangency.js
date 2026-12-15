@@ -432,9 +432,9 @@ function solveSet(members, ents, cons, surfaces, pts, sigma, mode, sgn, len) {
  * Make the mesh's tangent pairs exact. surfaces is changed in place (Map label -> [kind, params]).
  * sigma(g): the vertex noise of g's fit (its vertices weigh 1 / sigma^2); accepts(g, kind, params): the shared
  * step's check; pts: each label's inlier vertices; locks: the shared step's (dirOf, lines, planeSet, ...). Labels
- * made tangent go into tangentSet. Returns info.
+ * made tangent go into tangentSet, and each pair made into pairs ([g, h]) when given. Returns info.
  */
-export function solveTangency(mesh, surfaces, { sigma, accepts, pts, cfg, locks, tangentSet, values = [], solvedSet = new Set() }) {
+export function solveTangency(mesh, surfaces, { sigma, accepts, pts, cfg, locks, tangentSet, values = [], solvedSet = new Set(), pairs = null }) {
   const t0 = performance.now();
   const info = { tangent_pairs: 0, tangent_made: 0, tangent_rejected: 0 };
   const cosT = Math.cos((cfg.TANGENT_DEG * Math.PI) / 180);
@@ -635,7 +635,7 @@ export function solveTangency(mesh, surfaces, { sigma, accepts, pts, cfg, locks,
       if (!made.length) return;
       for (const g of ms) { surfaces.set(g, [surfaces.get(g)[0], best.res.params.get(g)]); solvedSet.add(g); }
       for (const e of best.ents) e.d = best.res.dirs.get(e);
-      for (const p of made) { tangentSet.add(p.g1); tangentSet.add(p.g2); }
+      for (const p of made) { tangentSet.add(p.g1); tangentSet.add(p.g2); pairs?.push([p.g1, p.g2]); }
       info.tangent_made += made.length;
       if (sizes.length) info.values_with_tangency = (info.values_with_tangency ?? 0) + sizes.length;
       if (best.ents.length) info.tangent_directions_turned = (info.tangent_directions_turned ?? 0) + best.ents.length;

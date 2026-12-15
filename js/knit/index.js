@@ -182,18 +182,22 @@ function knitOne(oc, { positions, labels, surfaces, oriented = false }, { fallba
   if (freeform) Object.assign(info, addFreeform(mesh, surfs, onProgress, { split, firstLabel }));
   pieces = piecesOf(unsplit, mesh.F);
   const plainSurfs = new Map(surfs);              // the fits as they came, for the plain retry
+  // the groups made to meet exactly below (tangent pairs, a group on its neighbour's surface): progressive recovery
+  // puts them on their plain fits together (repair.js)
+  const bound = new Map();
+  const bind = (a, b) => { for (const [x, y] of [[a, b], [b, a]]) (bound.get(x) ?? bound.set(x, new Set()).get(x)).add(y); };
   // shared axes and directions made exact (knit/axes.js): coaxial faces meet without a kink
   if (axes) {
     const ta = performance.now();
     const r = shareAxes(mesh, surfs, axesOptions);
     surfs = r.surfaces;
+    for (const [a, b] of r.tangentPairs) bind(a, b);
     Object.assign(info, r.info, { axes_ms: Math.round(performance.now() - ta) });
   }
   // a group on its larger neighbour's surface takes it (axes.js absorbCoincident): one face, no edge between two fits
-  {
-    const ab = absorbCoincident(mesh, surfs);
-    if (ab.absorbed.size) { surfs = ab.surfaces; info.absorbed_coincident = ab.absorbed.size; }
-  }
+  const ab = absorbCoincident(mesh, surfs);
+  if (ab.absorbed.size) { surfs = ab.surfaces; info.absorbed_coincident = ab.absorbed.size; }
+  for (const [g, h] of ab.absorbed) bind(g, h);
   // each build's time (ms_clean, ms_plain, ms_mesh_clean, ms_mesh_plain): where a part's seconds went
   // (BUILD.PROF: each build's problems too, probs_<name>)
   const attempt = (sf, name) => {
@@ -266,7 +270,7 @@ function knitOne(oc, { positions, labels, surfaces, oriented = false }, { fallba
     const t = performance.now();
     // its trials stop where the whole-part retries did, a quarter of the deadline early, to leave its whole build time
     const recover = (maxFacetArea) => progressiveRecovery(oc, mesh, state0, shape, state0.surfaces, plainSurfs, info,
-      end - (deadline === Infinity ? 0 : deadline / 4), onProgress, { methodsMs: 4 * (info.ms_clean ?? Infinity), maxFacetArea, lastChance: end });
+      end - (deadline === Infinity ? 0 : deadline / 4), onProgress, { methodsMs: 4 * (info.ms_clean ?? Infinity), maxFacetArea, lastChance: end, bound, absorbed: ab.absorbed });
     let p = recover(planarShare);
     info.ms_progressive = Math.round(performance.now() - t);
     if (p.tier) { out = { shape: p.shape, sc: p.sc, tier: p.tier, facetTris: p.facetTris, facetArea: p.facetArea, demoted: p.demoted, splined: p.splined, splineArea: p.splineArea }; state = p.state; }

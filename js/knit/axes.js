@@ -273,7 +273,8 @@ function greedy(items, near, merge) {
 
 /**
  * Snap `surfaces` (Map label -> [kind, params]) of a KnitMesh to shared directions and axes. Returns
- * {surfaces (a new Map; unchanged entries are the same objects), info}.
+ * {surfaces (a new Map; unchanged entries are the same objects), info, rejected, tangentPairs (each [g, h] made
+ * exactly tangent: progressive recovery puts both on their plain fits together, repair.js)}.
  */
 export function shareAxes(mesh, surfaces, opts = {}) {
   const cfg = { ...AXES, ...opts };
@@ -575,19 +576,19 @@ export function shareAxes(mesh, surfaces, opts = {}) {
   for (const g of rejected) { locks.dirOf.delete(g); locks.planeSet.delete(g); }
   for (const L of locks.lines) L.members = L.members.filter((g) => !rejected.has(g));
   for (const [g, set] of locks.planeSet) locks.planeSet.set(g, set.filter((h) => !rejected.has(h)));
-  const tangentSet = new Set(), solvedSet = new Set();
+  const tangentSet = new Set(), solvedSet = new Set(), tangentPairs = [];
   const sigmaOf = (g) => Math.max(noiseOf.get(g), cfg.PRECISION_MIN * mesh.diag);
   const groups = cfg.VALUE_REL > 0 ? valueGroups(mesh, out, weight, pts, rms0, noisy ? cfg : { ...cfg, INTENT_REL: 0, INTENT_DEG: 0 }) : [];
   for (const k of groups) for (const it of k.items) if (it.byIntent) intent.add(it.g);
   // faces that meet smoothly made exactly tangent, all at once, with the equal sizes among them (knit/tangency.js)
-  if (cfg.TANGENT_DEG > 0) Object.assign(info, solveTangency(mesh, out, { sigma: sigmaOf, accepts, pts, cfg, locks, tangentSet, values: groups, solvedSet }));
+  if (cfg.TANGENT_DEG > 0) Object.assign(info, solveTangency(mesh, out, { sigma: sigmaOf, accepts, pts, cfg, locks, tangentSet, values: groups, solvedSet, pairs: tangentPairs }));
   if (cfg.VALUE_REL > 0) Object.assign(info, shareValues(out, groups, accepts, pts, solvedSet));
   Object.assign(info, info0);
   const byKind = {};
   for (const g of rejected) { const k = surfaces.get(g)[0]; byKind[k] = (byKind[k] ?? 0) + 1; }
   for (const [k, n] of Object.entries(byKind)) info[`axes_rejected_${k}`] = n;
   for (const [g, s] of out) if (s !== surfaces.get(g)) info.axes_snapped++;
-  return { surfaces: out, info, rejected };
+  return { surfaces: out, info, rejected, tangentPairs };
 }
 
 
